@@ -6,7 +6,10 @@ import 'package:recrea_app/core/widgets/auto_collapse_fab.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../core/constants/app_theme.dart';
+import '../../core/utils/error_translator.dart';
 import '../../core/network/cloudinary_service.dart';
+import '../../core/utils/receipt_pdf_service.dart';
+import '../../core/widgets/media_preview_dialog.dart';
 
 class PaymentsParentView extends ConsumerStatefulWidget {
   const PaymentsParentView({super.key});
@@ -20,6 +23,7 @@ class _PaymentsParentViewState extends ConsumerState<PaymentsParentView> {
   bool _isLoading = true;
   List _myPayments = [];
   List _myStudents = [];
+  String _parentStatusFilter = 'TODOS'; // 'TODOS', 'PENDIENTE', 'EN_REVISION', 'PAGADO', 'RECHAZADO'
 
   @override
   void initState() {
@@ -72,7 +76,7 @@ class _PaymentsParentViewState extends ConsumerState<PaymentsParentView> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Error al cargar pagos: $e'),
+            content: Text(ErrorTranslator.translate(e, fallback: 'No se pudieron cargar tus pagos.')),
             backgroundColor: RecreaTheme.rosa,
           ),
         );
@@ -169,11 +173,15 @@ class _PaymentsParentViewState extends ConsumerState<PaymentsParentView> {
                   if (existingPayment == null) ...[
                     DropdownButtonFormField<String>(
                       value: selectedStudentId,
+                      isExpanded: true,
                       decoration: const InputDecoration(labelText: 'Alumno(a)'),
                       items: _myStudents.map((s) {
                         return DropdownMenuItem<String>(
                           value: s['id'].toString(),
-                          child: Text('${s['first_names']} ${s['last_names']}'),
+                          child: Text(
+                            '${s['first_names']} ${s['last_names']}',
+                            overflow: TextOverflow.ellipsis,
+                          ),
                         );
                       }).toList(),
                       onChanged: (val) => setDialogState(
@@ -183,13 +191,14 @@ class _PaymentsParentViewState extends ConsumerState<PaymentsParentView> {
                     const SizedBox(height: 12),
                     DropdownButtonFormField<String>(
                       value: selectedConcept,
+                      isExpanded: true,
                       decoration: const InputDecoration(
                         labelText: 'Mes / Concepto a Pagar',
                       ),
                       items: conceptsList.map((c) {
                         return DropdownMenuItem<String>(
                           value: c,
-                          child: Text(c),
+                          child: Text(c, overflow: TextOverflow.ellipsis),
                         );
                       }).toList(),
                       onChanged: (val) => setDialogState(
@@ -221,21 +230,22 @@ class _PaymentsParentViewState extends ConsumerState<PaymentsParentView> {
                   ],
                   DropdownButtonFormField<String>(
                     value: selectedMethod,
+                    isExpanded: true,
                     decoration: const InputDecoration(
                       labelText: 'Medio de Pago',
                     ),
                     items: const [
                       DropdownMenuItem(
                         value: 'Yape',
-                        child: Text('Yape / Plin'),
+                        child: Text('Yape / Plin', overflow: TextOverflow.ellipsis),
                       ),
                       DropdownMenuItem(
                         value: 'BCP',
-                        child: Text('Transferencia BCP'),
+                        child: Text('Transferencia BCP', overflow: TextOverflow.ellipsis),
                       ),
                       DropdownMenuItem(
                         value: 'Interbank',
-                        child: Text('Transferencia Interbank'),
+                        child: Text('Transferencia Interbank', overflow: TextOverflow.ellipsis),
                       ),
                     ],
                     onChanged: (val) =>
@@ -354,7 +364,7 @@ class _PaymentsParentViewState extends ConsumerState<PaymentsParentView> {
                       } catch (e) {
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(
-                            content: Text('Error al enviar: $e'),
+                            content: Text(ErrorTranslator.translate(e, fallback: 'No se pudo enviar el comprobante. Inténtalo nuevamente.')),
                             backgroundColor: RecreaTheme.rosa,
                           ),
                         );
@@ -370,12 +380,23 @@ class _PaymentsParentViewState extends ConsumerState<PaymentsParentView> {
 
   @override
   Widget build(BuildContext context) {
-    final pendientes = _myPayments
+    final filteredAll = _myPayments.where((p) {
+      if (_parentStatusFilter == 'TODOS') return true;
+      return (p['status']?.toString() ?? '') == _parentStatusFilter;
+    }).toList();
+
+    final pendientes = filteredAll
         .where((p) => p['status'] == 'PENDIENTE' || p['status'] == 'RECHAZADO')
         .toList();
-    final historial = _myPayments
+    final historial = filteredAll
         .where((p) => p['status'] != 'PENDIENTE' && p['status'] != 'RECHAZADO')
         .toList();
+
+    final int countAll = _myPayments.length;
+    final int countPending = _myPayments.where((p) => p['status'] == 'PENDIENTE').length;
+    final int countReview = _myPayments.where((p) => p['status'] == 'EN_REVISION').length;
+    final int countPaid = _myPayments.where((p) => p['status'] == 'PAGADO').length;
+    final int countRejected = _myPayments.where((p) => p['status'] == 'RECHAZADO').length;
 
     return Scaffold(
       backgroundColor: RecreaTheme.fondoBase,
@@ -389,155 +410,249 @@ class _PaymentsParentViewState extends ConsumerState<PaymentsParentView> {
           ? const Center(
               child: CircularProgressIndicator(color: RecreaTheme.turquesa),
             )
-          : SingleChildScrollView(
-              padding: const EdgeInsets.all(24.0),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // TÍTULO INTEGRADO COMO TEXTO GRANDE
-                  const Text(
-                    'Pagar y Mis Comprobantes',
-                    style: TextStyle(
-                      fontSize: 24,
-                      fontWeight: FontWeight.w900,
-                      color: RecreaTheme.oscuro,
+          : RefreshIndicator(
+              color: RecreaTheme.turquesa,
+              onRefresh: _loadMyPayments,
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final isDesktop = constraints.maxWidth >= 900;
+                  final isWide = constraints.maxWidth > 850;
+                  final cards = [
+                    _buildBankBentoCard(
+                      bankName: 'Yape / Plin',
+                      holder: 'Centro Infantil Recrea',
+                      mainNumber: '987 654 321',
+                      subNumber: 'Aprobación rápida con captura',
+                      color: const Color(0xFF742384),
+                      icon: Icons.qr_code_2_rounded,
                     ),
-                  ),
-                  const Text(
-                    'Cuentas oficiales para transferencias y estado de vouchers',
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: RecreaTheme.textoMudo,
+                    _buildBankBentoCard(
+                      bankName: 'Banco de Crédito (BCP)',
+                      holder: 'Cuenta Corriente Soles',
+                      mainNumber: '191-23456789-0-12',
+                      subNumber: 'CCI: 00219100234567890125',
+                      color: const Color(0xFF002A8D),
+                      icon: Icons.account_balance_rounded,
                     ),
-                  ),
-                  const SizedBox(
-                    height: 28,
-                  ), // Margen para separarlo del contenido
-
-                  const Text(
-                    'Cuentas Autorizadas RECREA',
-                    style: TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.bold,
-                      color: RecreaTheme.oscuro,
+                    _buildBankBentoCard(
+                      bankName: 'Interbank',
+                      holder: 'Cuenta Corriente Soles',
+                      mainNumber: '200-3004567890',
+                      subNumber: 'CCI: 00320001300456789032',
+                      color: const Color(0xFF009B3A),
+                      icon: Icons.account_balance_wallet_rounded,
                     ),
-                  ),
-                  const SizedBox(height: 4),
-                  const Text(
-                    'Toca cualquier número para copiarlo y realiza tu transferencia.',
-                    style: TextStyle(color: RecreaTheme.textoMudo),
-                  ),
-                  const SizedBox(height: 16),
+                  ];
 
-                  // TARJETAS BENTO DE YAPE, BCP E INTERBANK
-                  LayoutBuilder(
-                    builder: (context, constraints) {
-                      final isWide = constraints.maxWidth > 850;
-                      final cards = [
-                        _buildBankBentoCard(
-                          bankName: 'Yape / Plin',
-                          holder: 'Centro Infantil Recrea',
-                          mainNumber: '987 654 321',
-                          subNumber: 'Aprobación rápida con captura',
-                          color: const Color(0xFF742384),
-                          icon: Icons.qr_code_2_rounded,
-                        ),
-                        _buildBankBentoCard(
-                          bankName: 'Banco de Crédito (BCP)',
-                          holder: 'Cuenta Corriente Soles',
-                          mainNumber: '191-23456789-0-12',
-                          subNumber: 'CCI: 00219100234567890125',
-                          color: const Color(0xFF002A8D),
-                          icon: Icons.account_balance_rounded,
-                        ),
-                        _buildBankBentoCard(
-                          bankName: 'Interbank',
-                          holder: 'Cuenta Corriente Soles',
-                          mainNumber: '200-3004567890',
-                          subNumber: 'CCI: 00320001300456789032',
-                          color: const Color(0xFF009B3A),
-                          icon: Icons.account_balance_wallet_rounded,
-                        ),
-                      ];
-
-                      if (isWide) {
-                        return Row(
-                          children: [
-                            Expanded(child: cards[0]),
-                            const SizedBox(width: 16),
-                            Expanded(child: cards[1]),
-                            const SizedBox(width: 16),
-                            Expanded(child: cards[2]),
-                          ],
-                        );
-                      } else {
-                        return Column(
-                          children: [
-                            cards[0],
-                            const SizedBox(height: 12),
-                            cards[1],
-                            const SizedBox(height: 12),
-                            cards[2],
-                          ],
-                        );
-                      }
-                    },
-                  ),
-
-                  const SizedBox(height: 32),
-                  const Text(
-                    'Pagos Pendientes por Regularizar',
-                    style: TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.bold,
-                      color: RecreaTheme.oscuro,
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  if (pendientes.isEmpty)
-                    Container(
-                      padding: const EdgeInsets.all(24),
-                      width: double.infinity,
-                      decoration: BoxDecoration(
-                        color: RecreaTheme.blanco,
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(color: RecreaTheme.bordeClaro),
-                      ),
-                      child: const Text(
-                        '¡Estás al día! No tienes cobros pendientes. Si realizaste un pago, usa el botón "Enviar Voucher de Pago".',
-                        textAlign: TextAlign.center,
+                  final pendingSection = Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Pagos Pendientes por Regularizar',
                         style: TextStyle(
-                          color: RecreaTheme.textoMudo,
+                          fontSize: 20,
                           fontWeight: FontWeight.bold,
+                          color: RecreaTheme.oscuro,
                         ),
                       ),
-                    )
-                  else
-                    ...pendientes.map(
-                      (p) => _buildPaymentCard(Map.from(p), isPending: true),
-                    ),
+                      const SizedBox(height: 16),
+                      if (pendientes.isEmpty)
+                        Container(
+                          padding: const EdgeInsets.all(24),
+                          width: double.infinity,
+                          decoration: BoxDecoration(
+                            color: RecreaTheme.blanco,
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(color: RecreaTheme.bordeClaro),
+                          ),
+                          child: const Text(
+                            '¡Estás al día! No tienes cobros pendientes. Si realizaste un pago, usa el botón "Enviar Voucher".',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: RecreaTheme.textoMudo,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        )
+                      else
+                        ...pendientes.map(
+                          (p) => _buildPaymentCard(Map.from(p), isPending: true),
+                        ),
+                    ],
+                  );
 
-                  const SizedBox(height: 32),
-                  const Text(
-                    'Historial y Vouchers en Validación',
-                    style: TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.bold,
-                      color: RecreaTheme.oscuro,
+                  final historySection = Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Historial y Vouchers en Validación',
+                        style: TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.bold,
+                          color: RecreaTheme.oscuro,
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      if (historial.isEmpty)
+                        Container(
+                          padding: const EdgeInsets.all(24),
+                          width: double.infinity,
+                          decoration: BoxDecoration(
+                            color: RecreaTheme.blanco,
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(color: RecreaTheme.bordeClaro),
+                          ),
+                          child: const Text(
+                            'Aún no has enviado comprobantes.',
+                            style: TextStyle(color: RecreaTheme.textoMudo),
+                          ),
+                        )
+                      else
+                        ...historial.map(
+                          (p) => _buildPaymentCard(Map.from(p), isPending: false),
+                        ),
+                    ],
+                  );
+
+                  return SingleChildScrollView(
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    padding: EdgeInsets.all(isDesktop ? 32.0 : 24.0),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'Pagar y Mis Comprobantes',
+                          style: TextStyle(
+                            fontSize: 24,
+                            fontWeight: FontWeight.w900,
+                            color: RecreaTheme.oscuro,
+                          ),
+                        ),
+                        const Text(
+                          'Cuentas oficiales para transferencias y estado de vouchers',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: RecreaTheme.textoMudo,
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+
+                        const Text(
+                          'Cuentas Autorizadas RECREA',
+                          style: TextStyle(
+                            fontSize: 20,
+                            fontWeight: FontWeight.bold,
+                            color: RecreaTheme.oscuro,
+                          ),
+                        ),
+                        
+                        
+                        const SizedBox(height: 8),
+
+                        if (isWide)
+                          Row(
+                            children: [
+                              Expanded(child: cards[0]),
+                              const SizedBox(width: 16),
+                              Expanded(child: cards[1]),
+                              const SizedBox(width: 16),
+                              Expanded(child: cards[2]),
+                            ],
+                          )
+                        else
+                          Column(
+                            children: [
+                              cards[0],
+                              const SizedBox(height: 12),
+                              cards[1],
+                              const SizedBox(height: 12),
+                              cards[2],
+                            ],
+                          ),
+
+                        const SizedBox(height: 32),
+
+                        // FILTRO DE ESTADO DE VOUCHERS PARA EL PADRE
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Text(
+                              'Filtrar mis vouchers:',
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w800,
+                                color: RecreaTheme.textoMudo,
+                              ),
+                            ),
+                            Container(
+                              height: 40,
+                              padding: const EdgeInsets.symmetric(horizontal: 12),
+                              decoration: BoxDecoration(
+                                color: RecreaTheme.blanco,
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(color: RecreaTheme.bordeClaro, width: 1.4),
+                              ),
+                              child: DropdownButtonHideUnderline(
+                                child: DropdownButton<String>(
+                                  value: _parentStatusFilter,
+                                  borderRadius: BorderRadius.circular(16),
+                                  icon: const Icon(Icons.keyboard_arrow_down_rounded, color: RecreaTheme.turquesa, size: 20),
+                                  style: const TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w900,
+                                    color: RecreaTheme.oscuro,
+                                  ),
+                                  items: [
+                                    DropdownMenuItem(value: 'TODOS', child: Text('Todos ($countAll)')),
+                                    DropdownMenuItem(value: 'PENDIENTE', child: Text('Pendientes ($countPending)')),
+                                    DropdownMenuItem(value: 'EN_REVISION', child: Text('En Revisión ($countReview)')),
+                                    DropdownMenuItem(value: 'PAGADO', child: Text('Validados ($countPaid)')),
+                                    if (countRejected > 0)
+                                      DropdownMenuItem(value: 'RECHAZADO', child: Text('Observados ($countRejected)')),
+                                  ],
+                                  onChanged: (val) {
+                                    if (val != null) setState(() => _parentStatusFilter = val);
+                                  },
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 20),
+
+                        if (isDesktop)
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              if (_parentStatusFilter == 'TODOS' ||
+                                  _parentStatusFilter == 'PENDIENTE' ||
+                                  _parentStatusFilter == 'RECHAZADO')
+                                Expanded(child: pendingSection),
+                              if (_parentStatusFilter == 'TODOS')
+                                const SizedBox(width: 24),
+                              if (_parentStatusFilter == 'TODOS' ||
+                                  _parentStatusFilter == 'EN_REVISION' ||
+                                  _parentStatusFilter == 'PAGADO')
+                                Expanded(child: historySection),
+                            ],
+                          )
+                        else ...[
+                          if (_parentStatusFilter == 'TODOS' ||
+                              _parentStatusFilter == 'PENDIENTE' ||
+                              _parentStatusFilter == 'RECHAZADO') ...[
+                            pendingSection,
+                            const SizedBox(height: 32),
+                          ],
+                          if (_parentStatusFilter == 'TODOS' ||
+                              _parentStatusFilter == 'EN_REVISION' ||
+                              _parentStatusFilter == 'PAGADO')
+                            historySection,
+                        ],
+                        const SizedBox(height: 60),
+                      ],
                     ),
-                  ),
-                  const SizedBox(height: 16),
-                  if (historial.isEmpty)
-                    const Text(
-                      'Aún no has enviado comprobantes.',
-                      style: TextStyle(color: RecreaTheme.textoMudo),
-                    )
-                  else
-                    ...historial.map(
-                      (p) => _buildPaymentCard(Map.from(p), isPending: false),
-                    ),
-                  const SizedBox(height: 60),
-                ],
+                  );
+                },
               ),
             ),
     );
@@ -766,22 +881,59 @@ class _PaymentsParentViewState extends ConsumerState<PaymentsParentView> {
                     ),
                   ),
                 ),
-                if (isPending)
-                  ElevatedButton(
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: RecreaTheme.turquesa,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 8,
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    if (payment['voucher_url'] != null &&
+                        payment['voucher_url'].toString().isNotEmpty)
+                      OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: RecreaTheme.turquesa,
+                          side: const BorderSide(color: RecreaTheme.turquesa),
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                        ),
+                        onPressed: () => MediaPreviewDialog.show(
+                          context,
+                          title: '${payment['concept']} • S/ ${payment['amount']}',
+                          url: payment['voucher_url'].toString(),
+                        ),
+                        icon: const Icon(Icons.zoom_in_rounded, size: 15),
+                        label: const Text('Voucher', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                       ),
-                    ),
-                    onPressed: () =>
-                        _showSendVoucherDialog(existingPayment: payment),
-                    child: const Text(
-                      'Adjuntar Voucher',
-                      style: TextStyle(fontSize: 12),
-                    ),
-                  ),
+                    if (status == 'PAGADO')
+                      ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: RecreaTheme.verde,
+                          foregroundColor: RecreaTheme.blanco,
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                        ),
+                        onPressed: () => ReceiptPdfService.printReceipt(
+                          payment: Map<String, dynamic>.from(payment),
+                          studentName: studentName,
+                        ),
+                        icon: const Icon(Icons.picture_as_pdf_rounded, size: 15),
+                        label: const Text('Recibo PDF', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                      ),
+                    if (isPending)
+                      ElevatedButton(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: RecreaTheme.turquesa,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 16,
+                            vertical: 8,
+                          ),
+                        ),
+                        onPressed: () =>
+                            _showSendVoucherDialog(existingPayment: payment),
+                        child: const Text(
+                          'Adjuntar Voucher',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                      ),
+                  ],
+                ),
               ],
             ),
           ],

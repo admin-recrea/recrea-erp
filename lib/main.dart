@@ -1,11 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:recrea_app/features/auth/auth_provider.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-import 'dart:ui'; 
+import 'dart:ui';
 import 'core/constants/app_theme.dart';
 import 'core/constants/supabase_keys.dart';
 import 'core/router/app_router.dart';
+import 'core/services/push_notification_service.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -13,6 +13,9 @@ void main() async {
     url: SupabaseKeys.url,
     anonKey: SupabaseKeys.anonKey,
   );
+  // Inicializa Firebase Cloud Messaging (Android + Web) para notificaciones Push con app cerrada
+  await PushNotificationService.initialize();
+
   runApp(const ProviderScope(child: RecreaApp()));
 }
 
@@ -28,7 +31,6 @@ class RecreaApp extends ConsumerWidget {
       debugShowCheckedModeBanner: false,
       theme: RecreaTheme.lightTheme,
       routerConfig: goRouter,
-      // 2. <-- AÑADE ESTO PARA PERMITIR DESLIZAR CARRUSELES CON MOUSE EN WEB
       scrollBehavior: const MaterialScrollBehavior().copyWith(
         dragDevices: {
           PointerDeviceKind.touch,
@@ -36,7 +38,6 @@ class RecreaApp extends ConsumerWidget {
           PointerDeviceKind.trackpad,
         },
       ),
-      
     );
   }
 }

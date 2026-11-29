@@ -1,11 +1,12 @@
 import 'package:flutter/material.dart';
-import 'package:recrea_app/core/network/cloudinary_service.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/constants/app_theme.dart';
+import '../../core/utils/error_translator.dart';
 import '../../core/utils/carnet_pdf_service.dart';
 import '../../core/widgets/auto_collapse_fab.dart';
+import '../../core/widgets/media_preview_dialog.dart';
 
 class EnrollmentScreen extends StatefulWidget {
   const EnrollmentScreen({super.key});
@@ -26,6 +27,7 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
   List _classrooms = [];
   List _teachers = [];
   List _students = [];
+  Map<String, Map<String, dynamic>> _parentByStudentId = {};
 
   final Set<String> _selectedStudentIdsForPrint = {};
 
@@ -68,10 +70,9 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
     await showDialog(
       context: context,
       builder: (ctx) {
+        bool isSaving = false;
         return StatefulBuilder(
           builder: (context, setDialogState) {
-            bool isSaving = false;
-
             return AlertDialog(
               backgroundColor: RecreaTheme.blanco,
               shape: RoundedRectangleBorder(
@@ -91,6 +92,7 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
                 children: [
                   DropdownButtonFormField<String>(
                     value: selectedTeacherId,
+                    isExpanded: true,
                     decoration: InputDecoration(
                       labelText: 'Maestra asignada',
                       prefixIcon: const Icon(
@@ -107,6 +109,7 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
                         child: Text(
                           'Sin maestra asignada',
                           style: TextStyle(color: RecreaTheme.textoMudo),
+                          overflow: TextOverflow.ellipsis,
                         ),
                       ),
                       ..._teachers.map((t) {
@@ -114,6 +117,7 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
                           value: t['id'].toString(),
                           child: Text(
                             t['full_name']?.toString() ?? 'Sin nombre',
+                            overflow: TextOverflow.ellipsis,
                           ),
                         );
                       }),
@@ -157,7 +161,7 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
                             if (mounted) {
                               ScaffoldMessenger.of(context).showSnackBar(
                                 SnackBar(
-                                  content: Text('Error al guardar: $e'),
+                                  content: Text(ErrorTranslator.translate(e, fallback: 'No se pudo guardar el registro.')),
                                   backgroundColor: RecreaTheme.rosa,
                                 ),
                               );
@@ -213,7 +217,7 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
         }
       }
 
-      final results = await Future.wait([
+      final results = await Future.wait<dynamic>([
         _supabase
             .from('profiles')
             .select('id, full_name')
@@ -226,20 +230,33 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
             .from('students')
             .select('*, classrooms(name)')
             .order('created_at', ascending: false),
+        _supabase
+            .from('student_parents')
+            .select('student_id, profiles(id, full_name, phone)'),
       ]);
+
+      final Map<String, Map<String, dynamic>> parentMap = {};
+      for (final row in (results[3] as List)) {
+        final stId = row['student_id']?.toString();
+        final p = row['profiles'];
+        if (stId != null && p != null) {
+          parentMap[stId] = Map<String, dynamic>.from(p);
+        }
+      }
 
       if (mounted) {
         setState(() {
           _teachers = List.from(results[0]);
           _classrooms = List.from(results[1]);
           _students = List.from(results[2]);
+          _parentByStudentId = parentMap;
         });
       }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Error al cargar datos: $e'),
+            content: Text(ErrorTranslator.translate(e, fallback: 'No se pudieron cargar los datos de matrícula.')),
             backgroundColor: RecreaTheme.rosa,
           ),
         );
@@ -269,7 +286,7 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Error al actualizar: $e'),
+            content: Text(ErrorTranslator.translate(e, fallback: 'No se pudo actualizar el estado del alumno.')),
             backgroundColor: RecreaTheme.rosa,
           ),
         );
@@ -281,42 +298,31 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
     }
   }
 
-  Future<void> _openDriveLink(String? url) async {
-    if (url == null || url.isEmpty) return;
-
-    String formattedUrl = url.trim();
-    if (!formattedUrl.startsWith('http://') &&
-        !formattedUrl.startsWith('https://')) {
-      formattedUrl = 'https://$formattedUrl';
+  Future<void> _sendMissingDocsWhatsApp(Map<String, dynamic> student) async {
+    final stId = student['id']?.toString() ?? '';
+    final parent = _parentByStudentId[stId];
+    final phone = parent?['phone']?.toString() ?? '';
+    if (phone.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('El apoderado no tiene número de celular registrado.'),
+          backgroundColor: RecreaTheme.amarillo,
+        ),
+      );
+      return;
     }
 
-    final uri = Uri.parse(formattedUrl);
+    final cleanPhone = phone.replaceAll(RegExp(r'[^0-9]'), '');
+    final fullPhone = cleanPhone.startsWith('51') ? cleanPhone : '51$cleanPhone';
+    final parentName = parent?['full_name']?.toString() ?? 'Familia Recrea';
+    final stName = '${student['first_names'] ?? ''} ${student['last_names'] ?? ''}'.trim();
 
-    try {
-      if (await canLaunchUrl(uri)) {
-        await launchUrl(
-          uri,
-          mode: LaunchMode.externalApplication,
-        );
-      } else {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('No se pudo abrir el enlace de Google Drive'),
-              backgroundColor: RecreaTheme.rosa,
-            ),
-          );
-        }
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Error al abrir enlace: $e'),
-            backgroundColor: RecreaTheme.rosa,
-          ),
-        );
-      }
+    final msg = Uri.encodeComponent(
+      'Hola $parentName, le saludamos de RECREA. Le recordamos completar o actualizar los documentos de matrícula de $stName (Foto y DNI) en la app RECREA para finalizar su verificación.',
+    );
+    final uri = Uri.parse('https://wa.me/$fullPhone?text=$msg');
+    if (await canLaunchUrl(uri)) {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
     }
   }
 
@@ -325,6 +331,10 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
     final childDniUrl = student['child_dni_url']?.toString();
     final parentDniUrl = student['parent_dni_url']?.toString();
     final driveUrl = student['drive_docs_url']?.toString();
+    final stId = student['id']?.toString() ?? '';
+    final bool isVerified = student['docs_verified'] == true;
+    final bool hasParentPhone =
+        (_parentByStudentId[stId]?['phone']?.toString().isNotEmpty ?? false);
 
     showDialog(
       context: context,
@@ -339,49 +349,82 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
           ),
         ),
         content: SizedBox(
-          width: 400,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (photoUrl != null && photoUrl.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 16),
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(16),
-                    child: Image.network(
-                      photoUrl,
-                      height: 120,
-                      width: 120,
-                      fit: BoxFit.cover,
+          width: 420,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (photoUrl != null && photoUrl.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 16),
+                    child: InkWell(
+                      onTap: () => MediaPreviewDialog.show(
+                        context,
+                        title: 'Foto de ${student['first_names']}',
+                        url: photoUrl,
+                      ),
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(16),
+                        child: Image.network(
+                          photoUrl,
+                          height: 120,
+                          width: 120,
+                          fit: BoxFit.cover,
+                        ),
+                      ),
                     ),
                   ),
+                _buildAdminDocTile(
+                  'Foto del Niño(a)',
+                  photoUrl,
+                  Icons.face_retouching_natural_rounded,
                 ),
-              _buildAdminDocTile(
-                'Foto del Niño(a)',
-                photoUrl,
-                Icons.face_retouching_natural_rounded,
-              ),
-              const SizedBox(height: 10),
-              _buildAdminDocTile(
-                'DNI del Niño(a) (PDF / Img)',
-                childDniUrl,
-                Icons.badge_rounded,
-              ),
-              const SizedBox(height: 10),
-              _buildAdminDocTile(
-                'DNI del Apoderado (PDF / Img)',
-                parentDniUrl,
-                Icons.assignment_ind_rounded,
-              ),
-              if (driveUrl != null && driveUrl.isNotEmpty) ...[
                 const SizedBox(height: 10),
                 _buildAdminDocTile(
-                  'Carpeta Drive (Antiguo)',
-                  driveUrl,
-                  Icons.add_to_drive_rounded,
+                  'DNI del Niño(a) (PDF / Img)',
+                  childDniUrl,
+                  Icons.badge_rounded,
                 ),
+                const SizedBox(height: 10),
+                _buildAdminDocTile(
+                  'DNI del Apoderado (PDF / Img)',
+                  parentDniUrl,
+                  Icons.assignment_ind_rounded,
+                ),
+                if (driveUrl != null && driveUrl.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  _buildAdminDocTile(
+                    'Carpeta Drive (Antiguo)',
+                    driveUrl,
+                    Icons.add_to_drive_rounded,
+                  ),
+                ],
+                if (!isVerified && hasParentPhone) ...[
+                  const SizedBox(height: 16),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: RecreaTheme.turquesa,
+                        side: const BorderSide(color: RecreaTheme.turquesa),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                      ),
+                      onPressed: () {
+                        Navigator.pop(ctx);
+                        _sendMissingDocsWhatsApp(student);
+                      },
+                      icon: const Icon(Icons.chat_rounded, size: 18),
+                      label: const Text(
+                        'Solicitar documentos por WhatsApp',
+                        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5),
+                      ),
+                    ),
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
         actions: [
@@ -389,7 +432,26 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
             onPressed: () => Navigator.pop(ctx),
             child: const Text(
               'Cerrar',
-              style: TextStyle(fontWeight: FontWeight.bold),
+              style: TextStyle(fontWeight: FontWeight.bold, color: RecreaTheme.textoMudo),
+            ),
+          ),
+          ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: isVerified ? RecreaTheme.amarillo : RecreaTheme.verde,
+              foregroundColor: RecreaTheme.blanco,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+            ),
+            onPressed: () {
+              Navigator.pop(ctx);
+              _toggleDocsVerified(stId, isVerified);
+            },
+            icon: Icon(
+              isVerified ? Icons.pending_actions_rounded : Icons.verified_rounded,
+              size: 18,
+            ),
+            label: Text(
+              isVerified ? 'Marcar Pendiente' : 'Validar Documentos',
+              style: const TextStyle(fontWeight: FontWeight.bold),
             ),
           ),
         ],
@@ -418,7 +480,7 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
         style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
       ),
       subtitle: Text(
-        hasFile ? 'Subido • Toca para abrir' : 'Pendiente de subir',
+        hasFile ? 'Subido • Toca para previsualizar' : 'Pendiente de subir',
         style: TextStyle(
           fontSize: 11,
           color: hasFile ? RecreaTheme.turquesa : RecreaTheme.textoMudo,
@@ -426,12 +488,14 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
       ),
       trailing: hasFile
           ? const Icon(
-              Icons.open_in_new_rounded,
+              Icons.zoom_in_rounded,
               size: 18,
               color: RecreaTheme.turquesa,
             )
           : null,
-      onTap: hasFile ? () => _openDriveLink(url) : null,
+      onTap: hasFile
+          ? () => MediaPreviewDialog.show(context, title: label, url: url)
+          : null,
     );
   }
 
@@ -443,23 +507,8 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
     required String allergies,
     required String type,
     required String? driveUrl,
+    String? voucherUrl,
   }) async {
-    final voucherUrl = await CloudinaryService.pickAndUploadImage();
-
-    if (voucherUrl == null) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'Error al subir el comprobante o se canceló la selección',
-            ),
-            backgroundColor: RecreaTheme.rosa,
-          ),
-        );
-      }
-      return;
-    }
-
     try {
       final studentResponse = await _supabase
           .from('students')
@@ -485,6 +534,7 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
         'operation_number': 'ADMIN-REG',
         'voucher_url': voucherUrl,
         'status': 'PAGADO',
+        'validated_at': DateTime.now().toUtc().toIso8601String(),
       });
 
       if (mounted) {
@@ -501,7 +551,7 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Error en el registro: $e'),
+            content: Text(ErrorTranslator.translate(e, fallback: 'No se pudo completar el registro. Verifica los datos ingresados.')),
             backgroundColor: RecreaTheme.rosa,
           ),
         );
@@ -543,17 +593,18 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
               const SizedBox(height: 16),
               DropdownButtonFormField<String>(
                 value: selectedType,
+                isExpanded: true,
                 decoration: const InputDecoration(
                   labelText: 'Modalidad / Turno',
                 ),
                 items: const [
                   DropdownMenuItem(
                     value: 'regular',
-                    child: Text('Regular (Turno Mañana)'),
+                    child: Text('Regular (Turno Mañana)', overflow: TextOverflow.ellipsis),
                   ),
                   DropdownMenuItem(
                     value: 'terapia',
-                    child: Text('Terapia (Tarde)'),
+                    child: Text('Terapia (Tarde)', overflow: TextOverflow.ellipsis),
                   ),
                 ],
                 onChanged: (val) => setDialogState(() => selectedType = val!),
@@ -561,18 +612,19 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
               const SizedBox(height: 16),
               DropdownButtonFormField<String?>(
                 value: selectedTeacherId,
+                isExpanded: true,
                 decoration: const InputDecoration(
                   labelText: 'Maestra Asignada',
                 ),
                 items: [
                   const DropdownMenuItem<String?>(
                     value: null,
-                    child: Text('Sin asignar aún'),
+                    child: Text('Sin asignar aún', overflow: TextOverflow.ellipsis),
                   ),
                   ..._teachers.map(
                     (t) => DropdownMenuItem<String?>(
                       value: t['id'] as String,
-                      child: Text(t['full_name'] as String),
+                      child: Text(t['full_name'] as String, overflow: TextOverflow.ellipsis),
                     ),
                   ),
                 ],
@@ -652,6 +704,7 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
                 children: [
                   DropdownButtonFormField<int>(
                     value: selectedClassroomId,
+                    isExpanded: true,
                     decoration: const InputDecoration(
                       labelText: 'Aula Asignada',
                     ),
@@ -661,6 +714,7 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
                             value: c['id'] as int,
                             child: Text(
                               '${c['name']} (${c['type'] == 'regular' ? 'Mañana' : 'Tarde'})',
+                              overflow: TextOverflow.ellipsis,
                             ),
                           ),
                         )
@@ -766,8 +820,6 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
 
   @override
   Widget build(BuildContext context) {
-    final isDesktop = MediaQuery.of(context).size.width >= 900;
-
     return Scaffold(
       backgroundColor: RecreaTheme.fondoBase,
       body: _isLoading
@@ -785,20 +837,7 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
                   pinned: false,
                   elevation: 0,
                   backgroundColor: RecreaTheme.fondoBase,
-                  toolbarHeight: isDesktop ? 64 : 0,
-                  title: isDesktop
-                      ? const Padding(
-                          padding: EdgeInsets.only(left: 8),
-                          child: Text(
-                            'Matrícula',
-                            style: TextStyle(
-                              fontSize: 24,
-                              fontWeight: FontWeight.w900,
-                              color: RecreaTheme.oscuro,
-                            ),
-                          ),
-                        )
-                      : null,
+                  toolbarHeight: 0,
                   bottom: TabBar(
                     controller: _tabController,
                     indicatorColor: RecreaTheme.turquesa,
@@ -1305,6 +1344,26 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
                                         Map<String, dynamic>.from(s),
                                       ),
                                     ),
+                                    if (!docsVerified &&
+                                        (_parentByStudentId[stId]?['phone']
+                                                ?.toString()
+                                                .isNotEmpty ??
+                                            false)) ...[
+                                      const SizedBox(width: 12),
+                                      IconButton(
+                                        icon: const Icon(
+                                          Icons.chat_rounded,
+                                          color: RecreaTheme.verde,
+                                          size: 20,
+                                        ),
+                                        tooltip: 'Recordar Docs por WhatsApp',
+                                        padding: EdgeInsets.zero,
+                                        constraints: const BoxConstraints(),
+                                        onPressed: () => _sendMissingDocsWhatsApp(
+                                          Map<String, dynamic>.from(s),
+                                        ),
+                                      ),
+                                    ],
                                     const SizedBox(width: 12),
                                     InkWell(
                                       onTap: _updatingStudentId == s['id']

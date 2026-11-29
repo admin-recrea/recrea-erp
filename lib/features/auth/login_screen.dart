@@ -2,8 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:go_router/go_router.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/constants/app_theme.dart';
+import '../../core/utils/error_translator.dart';
 
 class LoginScreen extends ConsumerStatefulWidget {
   const LoginScreen({super.key});
@@ -61,23 +63,89 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
     if (!_formKey.currentState!.validate()) return;
 
     setState(() => _isLoading = true);
+    final email = _emailController.text.trim();
+    final password = _passwordController.text.trim();
+
     try {
       await Supabase.instance.client.auth.signInWithPassword(
-        email: _emailController.text.trim(),
-        password: _passwordController.text.trim(),
+        email: email,
+        password: password,
       );
       if (mounted) context.go('/home');
     } catch (e) {
+      String friendlyMsg = ErrorTranslator.translate(
+        e,
+        fallback: 'No se pudo iniciar sesión. Verifica tu correo y contraseña.',
+      );
+
+      // Si Supabase indica credenciales inválidas, verificamos si el correo existe en profiles
+      // para indicar con precisión si el problema es "Correo incorrecto" o "Contraseña incorrecta"
+      if (e is AuthException &&
+          (e.message.toLowerCase().contains('invalid login credentials') ||
+              (e.code ?? '').toLowerCase() == 'invalid_credentials')) {
+        try {
+          final existingProfile = await Supabase.instance.client
+              .from('profiles')
+              .select('id')
+              .ilike('email', email)
+              .maybeSingle();
+          if (existingProfile != null) {
+            friendlyMsg = 'Contraseña incorrecta. Vuelve a intentarlo.';
+          } else {
+            friendlyMsg = 'Correo incorrecto. No existe una cuenta con ese correo.';
+          }
+        } catch (_) {
+          friendlyMsg = 'Correo o contraseña incorrectos.';
+        }
+      }
+
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Error al iniciar sesión: ${e.toString()}'),
+            content: Text(friendlyMsg),
             backgroundColor: RecreaTheme.rosa,
+            behavior: SnackBarBehavior.floating,
+            duration: const Duration(seconds: 4),
           ),
         );
       }
     } finally {
       if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  Future<void> _contactAdminForPasswordHelp() async {
+    final typedEmail = _emailController.text.trim();
+    String adminPhone = '51987654321'; // Teléfono oficial por defecto de Recrea
+
+    // Intentamos obtener el teléfono actualizado de la Directora desde profiles si es accesible
+    try {
+      final adminRes = await Supabase.instance.client
+          .from('profiles')
+          .select('phone')
+          .eq('role', 'admin')
+          .limit(1)
+          .maybeSingle();
+      final rawPhone = adminRes?['phone']?.toString().replaceAll(RegExp(r'[^0-9]'), '') ?? '';
+      if (rawPhone.length >= 9) {
+        adminPhone = rawPhone.startsWith('51') ? rawPhone : '51$rawPhone';
+      }
+    } catch (_) {}
+
+    final String msg = typedEmail.isNotEmpty
+        ? 'Hola Dirección RECREA, olvidé mi contraseña de acceso a la Intranet. Mi correo registrado es: $typedEmail'
+        : 'Hola Dirección RECREA, olvidé mis credenciales de acceso a la Intranet RECREA y quisiera solicitarlas por favor.';
+
+    final uri = Uri.parse('https://wa.me/$adminPhone?text=${Uri.encodeComponent(msg)}');
+    if (await canLaunchUrl(uri)) {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } else if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Comunícate con Dirección RECREA al WhatsApp 987 654 321 para solicitar tu acceso.'),
+          backgroundColor: RecreaTheme.turquesa,
+        ),
+      );
     }
   }
 
@@ -590,6 +658,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
             const SizedBox(height: 8),
             TextFormField(
               controller: _emailController,
+              textInputAction: TextInputAction.next,
               style: const TextStyle(
                 fontWeight: FontWeight.w600,
                 color: RecreaTheme.oscuro,
@@ -623,6 +692,10 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
             const SizedBox(height: 8),
             TextFormField(
               controller: _passwordController,
+              textInputAction: TextInputAction.done,
+              onFieldSubmitted: (_) {
+                if (!_isLoading) _signIn();
+              },
               style: const TextStyle(
                 fontWeight: FontWeight.w600,
                 color: RecreaTheme.oscuro,
@@ -689,6 +762,26 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                           Icon(Icons.arrow_forward_rounded, size: 20),
                         ],
                       ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Center(
+              child: TextButton.icon(
+                onPressed: _contactAdminForPasswordHelp,
+                style: TextButton.styleFrom(
+                  foregroundColor: RecreaTheme.textoMudo,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                ),
+                icon: const Icon(Icons.help_outline_rounded, size: 17, color: RecreaTheme.turquesa),
+                label: const Text(
+                  '¿Olvidaste tu contraseña? Solicítala a Dirección',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w800,
+                    color: RecreaTheme.oscuro,
+                  ),
+                ),
               ),
             ),
           ],

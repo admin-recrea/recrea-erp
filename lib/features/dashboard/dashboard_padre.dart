@@ -21,6 +21,7 @@ class _DashboardPadreState extends State<DashboardPadre> {
   String _timeBreak = '11:15';
   String _timeExit = '12:30';
   // Datos del Alumno
+  String? _childStudentId;
   String _childFirstNames = 'tu pequeño(a)';
   String _childFullName = 'Alumno Recrea';
   String _childDni = '-';
@@ -49,13 +50,47 @@ class _DashboardPadreState extends State<DashboardPadre> {
   Timer? _bannerTimer;
   int _currentBannerIndex = 0;
 
-  List<Map<String, dynamic>> _announcements = [];  
+  List<Map<String, dynamic>> _announcements = [];
+  RealtimeChannel? _padreRealtimeChannel;
 
   @override
   void initState() {
     super.initState();
     _startBannerAutoPlay();
     _loadParentDashboardData();
+    _setupPadreRealtime();
+  }
+
+  void _setupPadreRealtime() {
+    try {
+      _padreRealtimeChannel = _supabase
+          .channel('padre_home_live_${DateTime.now().millisecondsSinceEpoch}')
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: 'classrooms',
+            callback: (_) {
+              if (mounted) _loadParentDashboardData(silent: true);
+            },
+          )
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: 'agenda_entries',
+            callback: (_) {
+              if (mounted) _loadParentDashboardData(silent: true);
+            },
+          )
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: 'payments',
+            callback: (_) {
+              if (mounted) _loadParentDashboardData(silent: true);
+            },
+          )
+          .subscribe();
+    } catch (_) {}
   }
 
   void _startBannerAutoPlay() {
@@ -72,14 +107,17 @@ class _DashboardPadreState extends State<DashboardPadre> {
 
   @override
   void dispose() {
+    if (_padreRealtimeChannel != null) {
+      _supabase.removeChannel(_padreRealtimeChannel!);
+    }
     _delayResetTimer?.cancel();
     _bannerTimer?.cancel();
     _bannerController.dispose();
     super.dispose();
   }
 
-  Future<void> _loadParentDashboardData() async {
-    setState(() => _isLoading = true);
+  Future<void> _loadParentDashboardData({bool silent = false}) async {
+    if (!silent) setState(() => _isLoading = true);
     try {
       final user = _supabase.auth.currentUser;
       if (user == null) return;
@@ -143,7 +181,8 @@ class _DashboardPadreState extends State<DashboardPadre> {
         final now = DateTime.now();
         activePersonalNotes = rawNotes.where((note) {
           if (note['is_signed'] != true) return true; // Sin firmar: siempre visible
-          final signedStr = note['signed_at']?.toString();
+          final signedStr =
+              note['signed_at']?.toString() ?? note['created_at']?.toString();
           if (signedStr == null || signedStr.isEmpty) return false;
           final signedAt = DateTime.parse(signedStr).toLocal();
           return now.difference(signedAt) < const Duration(hours: 24);
@@ -160,6 +199,7 @@ class _DashboardPadreState extends State<DashboardPadre> {
             _announcements = combinedCarousel;
             _currentBannerIndex = 0;
 
+            _childStudentId = studentId;
             _childFirstNames = st['first_names']?.toString() ?? 'tu pequeño(a)';
             _childFullName = '${st['first_names'] ?? ''} ${st['last_names'] ?? ''}'.trim();
             _childDni = st['dni']?.toString() ?? '-';
@@ -213,6 +253,7 @@ class _DashboardPadreState extends State<DashboardPadre> {
     // Registramos el aviso en agenda_entries como alerta del día para que Admin y Maestra vean QUIÉN llega tarde
     try {
       await _supabase.from('agenda_entries').insert({
+        'student_id': _childStudentId,
         'type': 'retraso',
         'title': '$_childFullName ($_classroomName)',
         'content': 'Aviso de demora: $label',
@@ -449,95 +490,105 @@ class _DashboardPadreState extends State<DashboardPadre> {
   // 1. VISTA CELULAR (ANUNCIOS -> SALUDO -> BENTO IGUALADO -> TRÁMITES -> AGENDA)
   // ===========================================================================
   Widget _buildMobileAppLayout() {
-    return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(20, 20, 20, 32),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // 1. CARRUSEL DE ANUNCIOS
-          _buildAnnouncementsCarousel(),
-          const SizedBox(height: 22),
+    return RefreshIndicator(
+      color: RecreaTheme.turquesa,
+      onRefresh: _loadParentDashboardData,
+      child: SingleChildScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(20, 20, 20, 32),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // 1. CARRUSEL DE ANUNCIOS
+            _buildAnnouncementsCarousel(),
+            const SizedBox(height: 22),
 
-          // 2. SALUDO Y PRÓXIMO PAGO
-          _buildHeaderGreeting(isDesktop: false),
-          const SizedBox(height: 16), // Un poquito más de margen
-          _buildDiscreetPaymentBanner(isDesktop: false), // <-- AQUÍ
-          const SizedBox(height: 20),
+            // 2. SALUDO Y PRÓXIMO PAGO
+            _buildHeaderGreeting(isDesktop: false),
+            const SizedBox(height: 16),
+            _buildDiscreetPaymentBanner(isDesktop: false),
+            const SizedBox(height: 20),
 
-          // 3. PASE EXPRESS Y AVISAR RETRASO
-          IntrinsicHeight(
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Expanded(child: _buildQrButtonCard()),
-                const SizedBox(width: 14),
-                Expanded(child: _buildLateNoticeCard()),
-              ],
+            // 3. PASE EXPRESS Y AVISAR RETRASO
+            IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(child: _buildQrButtonCard()),
+                  const SizedBox(width: 14),
+                  Expanded(child: _buildLateNoticeCard()),
+                ],
+              ),
             ),
-          ),
-          const SizedBox(height: 20),
+            const SizedBox(height: 20),
 
-          // 4. ACCESO RÁPIDO A TRÁMITES
-          _buildQuickAccessCard(),
-          const SizedBox(height: 20),
+            // 4. ACCESO RÁPIDO A TRÁMITES
+            _buildQuickAccessCard(),
+            const SizedBox(height: 20),
 
-          // 5. AGENDA DEL DÍA
-          _buildTodayScheduleCard(),
-        ],
+            // 5. AGENDA DEL DÍA
+            _buildTodayScheduleCard(),
+          ],
+        ),
       ),
     );
   }
 
   // ===========================================================================
-  // 2. VISTA WEB / PC
+  // 2. VISTA WEB / PC (FULL-WIDTH ERP DASHBOARD)
   // ===========================================================================
   Widget _buildDesktopWebLayout() {
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(32.0),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          _buildAnnouncementsCarousel(),
-          const SizedBox(height: 28),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Expanded(child: _buildHeaderGreeting(isDesktop: true)),
-              _buildDiscreetPaymentBanner(isDesktop: true), // <-- AQUÍ
-            ],
-          ),
-          const SizedBox(height: 28),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(
-                flex: 5,
-                child: Column(
-                  children: [
-                    IntrinsicHeight(
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Expanded(child: _buildQrButtonCard()),
-                          const SizedBox(width: 16),
-                          Expanded(child: _buildLateNoticeCard()),
-                        ],
+    return RefreshIndicator(
+      color: RecreaTheme.turquesa,
+      onRefresh: _loadParentDashboardData,
+      child: SingleChildScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(32.0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _buildAnnouncementsCarousel(),
+            const SizedBox(height: 28),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Expanded(child: _buildHeaderGreeting(isDesktop: true)),
+                _buildDiscreetPaymentBanner(isDesktop: true),
+              ],
+            ),
+            const SizedBox(height: 28),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  flex: 6,
+                  child: Column(
+                    children: [
+                      IntrinsicHeight(
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Expanded(child: _buildQrButtonCard()),
+                            const SizedBox(width: 18),
+                            Expanded(child: _buildLateNoticeCard()),
+                          ],
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 16),
-                    // 4. ACCESO RÁPIDO A TRÁMITES
-                    _buildQuickAccessCard(),
-                  ],
+                      const SizedBox(height: 18),
+                      // 4. ACCESO RÁPIDO A TRÁMITES
+                      _buildQuickAccessCard(),
+                    ],
+                  ),
                 ),
-              ),
-              const SizedBox(width: 24),
-              Expanded(
-                flex: 5,
-                child: _buildTodayScheduleCard(),
-              ),
-            ],
-          ),
-        ],
+                const SizedBox(width: 24),
+                Expanded(
+                  flex: 5,
+                  child: _buildTodayScheduleCard(),
+                ),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -677,7 +728,10 @@ class _DashboardPadreState extends State<DashboardPadre> {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        ann['content']?.toString() ?? '',
+                        (ann['content']?.toString() ?? '')
+                            .replaceAll(RegExp(r'\[IMG:.*?\]'), '')
+                            .replaceAll(RegExp(r'\[REM:.*?\]'), '')
+                            .trim(),
                         style: const TextStyle(
                           color: RecreaTheme.textoMudo,
                           fontSize: 13.5,
@@ -1064,35 +1118,38 @@ class _DashboardPadreState extends State<DashboardPadre> {
             ],
           ),
           const SizedBox(height: 16),
-          Row(
-            children: [
-              Expanded(
-                child: _buildQuickActionItem(
-                  icon: Icons.payments_rounded,
-                  label: 'Pagos y\nVouchers',
-                  color: RecreaTheme.rosa,
-                  route: '/payments_parent',
+          IntrinsicHeight(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(
+                  child: _buildQuickActionItem(
+                    icon: Icons.payments_rounded,
+                    label: 'Pagos y\nVouchers',
+                    color: RecreaTheme.rosa,
+                    route: '/payments_parent',
+                  ),
                 ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: _buildQuickActionItem(
-                  icon: Icons.backpack_rounded,
-                  label: 'Lista de\nÚtiles',
-                  color: RecreaTheme.turquesa,
-                  route: '/supplies',
+                const SizedBox(width: 10),
+                Expanded(
+                  child: _buildQuickActionItem(
+                    icon: Icons.backpack_rounded,
+                    label: 'Lista de\nÚtiles',
+                    color: RecreaTheme.turquesa,
+                    route: '/supplies',
+                  ),
                 ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: _buildQuickActionItem(
-                  icon: Icons.how_to_reg_rounded,
-                  label: 'Ficha de\nMatrícula',
-                  color: RecreaTheme.verde,
-                  route: '/enrollment_parent',
+                const SizedBox(width: 10),
+                Expanded(
+                  child: _buildQuickActionItem(
+                    icon: Icons.how_to_reg_rounded,
+                    label: 'Ficha de\nMatrícula',
+                    color: RecreaTheme.verde,
+                    route: '/enrollment_parent',
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           )
         ],
       ),
@@ -1116,12 +1173,15 @@ class _DashboardPadreState extends State<DashboardPadre> {
           border: Border.all(color: color.withValues(alpha: 0.15)),
         ),
         child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
           children: [
             Icon(icon, color: color, size: 26),
             const SizedBox(height: 8),
             Text(
               label,
               textAlign: TextAlign.center,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontSize: 11,
                 fontWeight: FontWeight.w800,
@@ -1157,7 +1217,6 @@ class _DashboardPadreState extends State<DashboardPadre> {
     final now = DateTime.now();
     final currentTime = now.hour + (now.minute / 60.0);
 
-    final tEntry = _timeToDouble(_timeEntry);
     final tAct = _timeToDouble(_timeActivities);
     final tBreak = _timeToDouble(_timeBreak);
     final tExit = _timeToDouble(_timeExit);

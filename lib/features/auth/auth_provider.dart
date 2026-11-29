@@ -18,7 +18,7 @@ final sidebarUserInfoProvider = FutureProvider<Map<String, dynamic>>((ref) async
 
   try {
     // Ejecutamos la consulta del perfil y del alumno en PARALELO (ahorra la mitad del tiempo)
-    final results = await Future.wait([
+    final results = await Future.wait<dynamic>([
       supabase
           .from('profiles')
           .select('role, full_name')
@@ -26,14 +26,12 @@ final sidebarUserInfoProvider = FutureProvider<Map<String, dynamic>>((ref) async
           .maybeSingle(),
       supabase
           .from('student_parents')
-          .select('students(first_names, last_names)')
-          .eq('parent_id', user.id)
-          .limit(1)
-          .maybeSingle(),
+          .select('student_id, students(id, first_names, last_names)')
+          .eq('parent_id', user.id),
     ]);
 
     final profile = results[0] as Map<String, dynamic>?;
-    final relRes = results[1] as Map<String, dynamic>?;
+    final relList = List<Map<String, dynamic>>.from((results[1] as List?) ?? []);
 
     final rawRole = (profile?['role']?.toString() ?? '').trim().toLowerCase();
     final fullName = profile?['full_name']?.toString() ?? '';
@@ -43,13 +41,37 @@ final sidebarUserInfoProvider = FutureProvider<Map<String, dynamic>>((ref) async
         'roleLabel': 'Maestra',
         'subLabel': fullName.isNotEmpty ? fullName : 'Docente',
         'rawRole': 'maestra',
+        'isParentUnlocked': true,
       };
     } else if (rawRole == 'padre') {
       String childName = '';
-      if (relRes != null && relRes['students'] != null) {
-        final st = relRes['students'];
-        childName = '${st['first_names'] ?? ''}${st['last_names'] ?? ''}'.trim();
+      final List<String> studentIds = [];
+      for (final row in relList) {
+        final st = row['students'];
+        if (st != null) {
+          if (childName.isEmpty) {
+            childName = '${st['first_names'] ?? ''} ${st['last_names'] ?? ''}'.trim();
+          }
+          final sid = (st['id'] ?? row['student_id'])?.toString() ?? '';
+          if (sid.isNotEmpty) studentIds.add(sid);
+        }
       }
+
+      bool hasApprovedPayment = false;
+      if (studentIds.isNotEmpty) {
+        try {
+          final payRes = await supabase
+              .from('payments')
+              .select('id, status')
+              .inFilter('student_id', studentIds)
+              .eq('status', 'PAGADO')
+              .limit(1);
+          hasApprovedPayment = (payRes as List).isNotEmpty;
+        } catch (_) {}
+      }
+
+      final bool hasStudent = studentIds.isNotEmpty;
+      final bool isParentUnlocked = hasStudent && hasApprovedPayment;
 
       return {
         'roleLabel': 'Padre / Apoderado',
@@ -57,12 +79,16 @@ final sidebarUserInfoProvider = FutureProvider<Map<String, dynamic>>((ref) async
             ? childName
             : (fullName.isNotEmpty ? fullName : 'Familia Recrea'),
         'rawRole': 'padre',
+        'hasStudent': hasStudent,
+        'hasApprovedPayment': hasApprovedPayment,
+        'isParentUnlocked': isParentUnlocked,
       };
     } else if (rawRole == 'admin') {
       return {
         'roleLabel': 'Admin',
         'subLabel': fullName.isNotEmpty ? fullName : 'Directora',
         'rawRole': 'admin',
+        'isParentUnlocked': true,
       };
     }
 

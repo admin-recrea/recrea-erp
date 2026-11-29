@@ -6,6 +6,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:intl/intl.dart';
 
 import '../../core/constants/app_theme.dart';
+import '../../core/utils/error_translator.dart';
 
 class CalendarScreen extends StatefulWidget {
   const CalendarScreen({super.key});
@@ -31,11 +32,45 @@ class _CalendarScreenState extends State<CalendarScreen> {
   // Variables para la vista móvil (TableCalendar)
   DateTime _focusedDay = DateTime.now();
   DateTime? _selectedDay = DateTime.now();
+  RealtimeChannel? _calendarRealtimeChannel;
 
   @override
   void initState() {
     super.initState();
     _loadEvents();
+    _setupCalendarRealtime();
+  }
+
+  void _setupCalendarRealtime() {
+    try {
+      _calendarRealtimeChannel = _supabase
+          .channel('calendar_live_sync_${DateTime.now().millisecondsSinceEpoch}')
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: 'classrooms',
+            callback: (_) {
+              if (mounted) _loadEvents();
+            },
+          )
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: 'calendar_events',
+            callback: (_) {
+              if (mounted) _loadEvents();
+            },
+          )
+          .subscribe();
+    } catch (_) {}
+  }
+
+  @override
+  void dispose() {
+    if (_calendarRealtimeChannel != null) {
+      _supabase.removeChannel(_calendarRealtimeChannel!);
+    }
+    super.dispose();
   }
 
   Future<void> _loadEvents() async {
@@ -118,7 +153,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
     } catch (e) {
       if (mounted)
         ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('Error: $e')));
+            .showSnackBar(SnackBar(content: Text(ErrorTranslator.translate(e, fallback: 'No se pudo cargar o guardar el evento.')), backgroundColor: RecreaTheme.rosa));
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
@@ -235,6 +270,28 @@ class _CalendarScreenState extends State<CalendarScreen> {
     return evs;
   }
 
+  Future<void> _deleteEvent(dynamic eventId) async {
+    if (eventId == null) return;
+    try {
+      await _supabase.from('calendar_events').delete().eq('id', eventId);
+      await _loadEvents();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Evento eliminado del calendario.'),
+            backgroundColor: RecreaTheme.oscuro,
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(ErrorTranslator.translate(e, fallback: 'No se pudo eliminar el evento.')), backgroundColor: RecreaTheme.rosa),
+        );
+      }
+    }
+  }
+
   Future<void> _showAddEventDialog() async {
     final titleCtrl = TextEditingController();
     final descCtrl = TextEditingController();
@@ -330,23 +387,24 @@ class _CalendarScreenState extends State<CalendarScreen> {
                   const SizedBox(height: 12),
                   DropdownButtonFormField(
                     value: selectedCategory,
+                    isExpanded: true,
                     decoration: const InputDecoration(labelText: 'Categoría'),
                     items: const [
                       DropdownMenuItem(
                         value: 'civico',
-                        child: Text('Personal'),
+                        child: Text('Personal', overflow: TextOverflow.ellipsis),
                       ),
                       DropdownMenuItem(
                         value: 'reunion',
-                        child: Text('Reunión / Escuela Padres'),
+                        child: Text('Reunión / Escuela Padres', overflow: TextOverflow.ellipsis),
                       ),
                       DropdownMenuItem(
                         value: 'pago',
-                        child: Text('Fecha de Pago'),
+                        child: Text('Fecha de Pago', overflow: TextOverflow.ellipsis),
                       ),
                       DropdownMenuItem(
                         value: 'actuacion',
-                        child: Text('Actuación / Fiesta'),
+                        child: Text('Actuación / Fiesta', overflow: TextOverflow.ellipsis),
                       ),
                     ],
                     onChanged: (val) =>
@@ -356,6 +414,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
                     const SizedBox(height: 12),
                     DropdownButtonFormField(
                       value: selectedAudience,
+                      isExpanded: true,
                       decoration: const InputDecoration(
                         labelText: 'Público objetivo',
                         prefixIcon: Icon(
@@ -366,19 +425,19 @@ class _CalendarScreenState extends State<CalendarScreen> {
                       items: const [
                         DropdownMenuItem(
                           value: 'privado',
-                          child: Text('Solo yo (Privado)'),
+                          child: Text('Solo yo (Privado)', overflow: TextOverflow.ellipsis),
                         ),
                         DropdownMenuItem(
                           value: 'padres',
-                          child: Text('Padres de Familia'),
+                          child: Text('Padres de Familia', overflow: TextOverflow.ellipsis),
                         ),
                         DropdownMenuItem(
                           value: 'maestras',
-                          child: Text('Maestras'),
+                          child: Text('Maestras', overflow: TextOverflow.ellipsis),
                         ),
                         DropdownMenuItem(
                           value: 'todos',
-                          child: Text('Todos (Público)'),
+                          child: Text('Todos (Público)', overflow: TextOverflow.ellipsis),
                         ),
                       ],
                       onChanged: (val) => setDialogState(
@@ -417,7 +476,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
                   _loadEvents();
                 } catch (e) {
                   ScaffoldMessenger.of(context)
-                      .showSnackBar(SnackBar(content: Text('Error: $e')));
+                      .showSnackBar(SnackBar(content: Text(ErrorTranslator.translate(e, fallback: 'No se pudo cargar o guardar el evento.')), backgroundColor: RecreaTheme.rosa));
                 }
               },
               child: const Text('Guardar'),
@@ -705,11 +764,13 @@ class _CalendarScreenState extends State<CalendarScreen> {
       );
     }
 
-    // SI NO, RENDERIZA EL EVENTO DE CALENDARIO NORMAL QUE YA TENÍAS:
     final category = ev['category']?.toString() ?? 'civico';
     final color = _getCategoryColor(category);
     final title = ev['title']?.toString() ?? 'Evento';
     final desc = ev['description']?.toString() ?? '';
+    final currentUserId = _supabase.auth.currentUser?.id;
+    final canDelete = _currentUserRole == 'admin' ||
+        (currentUserId != null && ev['user_id']?.toString() == currentUserId);
 
     return Container(
       margin: const EdgeInsets.only(bottom: 16),
@@ -729,7 +790,6 @@ class _CalendarScreenState extends State<CalendarScreen> {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Bloque Izquierdo: Cápsula Bento suave en lugar de una línea dura
           Container(
             width: 70,
             padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 4),
@@ -742,7 +802,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
                 Icon(_getCategoryIcon(category), color: color, size: 24),
                 const SizedBox(height: 8),
                 Text(
-                  'Todo\nel día', // Si luego agregas hora a la BD, la pones aquí
+                  'Todo\nel día',
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 10,
@@ -755,19 +815,32 @@ class _CalendarScreenState extends State<CalendarScreen> {
             ),
           ),
           const SizedBox(width: 16),
-          // Bloque Derecho: Detalles
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Text(
-                  title,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.w900,
-                    fontSize: 16,
-                    color: RecreaTheme.oscuro,
-                  ),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        title,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w900,
+                          fontSize: 16,
+                          color: RecreaTheme.oscuro,
+                        ),
+                      ),
+                    ),
+                    if (canDelete)
+                      IconButton(
+                        tooltip: 'Eliminar evento',
+                        constraints: const BoxConstraints(),
+                        padding: EdgeInsets.zero,
+                        icon: const Icon(Icons.delete_outline_rounded, color: RecreaTheme.rosa, size: 19),
+                        onPressed: () => _deleteEvent(ev['id']),
+                      ),
+                  ],
                 ),
                 const SizedBox(height: 6),
                 Text(
@@ -988,6 +1061,21 @@ class _CalendarScreenState extends State<CalendarScreen> {
                                       ],
                                     ),
                                   ),
+                                  if (!isRoutine &&
+                                      (_currentUserRole == 'admin' ||
+                                          ev['user_id']?.toString() ==
+                                              _supabase.auth.currentUser?.id))
+                                    IconButton(
+                                      tooltip: 'Eliminar',
+                                      constraints: const BoxConstraints(),
+                                      padding: EdgeInsets.zero,
+                                      icon: const Icon(
+                                        Icons.delete_outline_rounded,
+                                        size: 17,
+                                        color: RecreaTheme.rosa,
+                                      ),
+                                      onPressed: () => _deleteEvent(ev['id']),
+                                    ),
                                 ],
                               ),
                             );

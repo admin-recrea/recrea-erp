@@ -2,9 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
-import 'package:recrea_app/core/router/responsive_shell.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../core/constants/app_theme.dart';
+import '../../core/utils/error_translator.dart';
 import 'qr_scanner_view.dart';
 import '../auth/auth_provider.dart';
 import 'dashboard_padre.dart';
@@ -26,7 +26,7 @@ class HomeScreen extends ConsumerWidget {
           child: Padding(
             padding: const EdgeInsets.all(24.0),
             child: Text(
-              'Error al cargar perfil: $error',
+              ErrorTranslator.translate(error, fallback: 'No se pudo cargar tu perfil. Verifica tu conexión.'),
               textAlign: TextAlign.center,
               style: const TextStyle(color: RecreaTheme.rosa, fontWeight: FontWeight.bold),
             ),
@@ -70,7 +70,7 @@ class AdminDashboardView extends StatefulWidget {
 }
 
 class _AdminDashboardViewState extends State<AdminDashboardView> {
-  Map<String, double> _weeklyAttendance = {'Lun': 0.0, 'Mar': 0.0, 'Mié': 0.0, 'Jue': 0.0};
+  Map<String, double> _weeklyAttendance = {'Lun': 0.0, 'Mar': 0.0, 'Mié': 0.0, 'Jue': 0.0, 'Vie': 0.0};
   final _supabase = Supabase.instance.client;
   bool _isLoading = true;
 
@@ -95,15 +95,51 @@ class _AdminDashboardViewState extends State<AdminDashboardView> {
   // Lista nominal de quiénes llegan tarde hoy
   List _lateNoticesToday = [];
   List _upcomingEvents = [];
+  RealtimeChannel? _adminRealtimeChannel;
 
   @override
   void initState() {
     super.initState();
     _loadAdminDashboardData();
+    _setupAdminRealtime();
+  }
+
+  void _setupAdminRealtime() {
+    try {
+      _adminRealtimeChannel = _supabase
+          .channel('admin_home_live_${DateTime.now().millisecondsSinceEpoch}')
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: 'agenda_entries',
+            callback: (_) {
+              if (mounted) _loadAdminDashboardData();
+            },
+          )
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: 'payments',
+            callback: (_) {
+              if (mounted) _loadAdminDashboardData();
+            },
+          )
+          .subscribe();
+    } catch (_) {}
+  }
+
+  @override
+  void dispose() {
+    if (_adminRealtimeChannel != null) {
+      _supabase.removeChannel(_adminRealtimeChannel!);
+    }
+    super.dispose();
   }
 
   Future<void> _loadAdminDashboardData() async {
-    setState(() => _isLoading = true);
+    if (_regularStudents.isEmpty && _workshopStudents.isEmpty) {
+      setState(() => _isLoading = true);
+    }
     try {
       final todayStr = DateTime.now().toIso8601String().split('T')[0];
 
@@ -132,10 +168,10 @@ class _AdminDashboardViewState extends State<AdminDashboardView> {
       
       // NUEVO: Procesar asistencias reales
       final attList = List.from(results[4]);
-      Map<String, int> presentsPerDay = {'1': 0, '2': 0, '3': 0, '4': 0}; // 1=Lun, 2=Mar, etc.
+      Map<String, int> presentsPerDay = {'1': 0, '2': 0, '3': 0, '4': 0, '5': 0}; // 1=Lun..5=Vie
       
       for (var a in attList) {
-        if (a['status'] == 'presente') {
+        if (a['status'] == 'presente' || a['status'] == 'tardanza') {
           final date = DateTime.parse(a['date'].toString());
           final weekday = date.weekday.toString();
           if (presentsPerDay.containsKey(weekday)) {
@@ -249,15 +285,14 @@ class _AdminDashboardViewState extends State<AdminDashboardView> {
           _lateNoticesToday = lateFromDb;
           _upcomingEvents = events;
 
-          // ---> PEGA EL CÓDIGO EXACTAMENTE AQUÍ <---
           final totalReg = regStudents.isEmpty ? 1 : regStudents.length;
           _weeklyAttendance = {
             'Lun': (presentsPerDay['1']! / totalReg).clamp(0.0, 1.0),
             'Mar': (presentsPerDay['2']! / totalReg).clamp(0.0, 1.0),
             'Mié': (presentsPerDay['3']! / totalReg).clamp(0.0, 1.0),
             'Jue': (presentsPerDay['4']! / totalReg).clamp(0.0, 1.0),
+            'Vie': (presentsPerDay['5']! / totalReg).clamp(0.0, 1.0),
           };
-          // ------------------------------------------
         });
       }
     } catch (_) {
@@ -287,77 +322,82 @@ class _AdminDashboardViewState extends State<AdminDashboardView> {
     final isMobile = MediaQuery.of(context).size.width < 700;
 
     return SafeArea(
-      child: SingleChildScrollView(
-        padding: EdgeInsets.fromLTRB(isMobile ? 20 : 32, 24, isMobile ? 20 : 32, 36),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // 1. CABECERA DIRECTIVA
-            _buildTopHeader(isMobile),
-            const SizedBox(height: 22),
+      child: RefreshIndicator(
+        color: RecreaTheme.turquesa,
+        onRefresh: _loadAdminDashboardData,
+        child: SingleChildScrollView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: EdgeInsets.fromLTRB(isMobile ? 20 : 32, 24, isMobile ? 20 : 32, 36),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // 1. CABECERA DIRECTIVA
+              _buildTopHeader(isMobile),
+              const SizedBox(height: 22),
 
-            // 2. KPIs PRINCIPALES (CLASES VS FINANZAS VS TALLERES)
-            _buildKpiSection(),
-            const SizedBox(height: 22),
+              // 2. KPIs PRINCIPALES (CLASES VS FINANZAS VS TALLERES)
+              _buildKpiSection(),
+              const SizedBox(height: 22),
 
-            // 3. DISEÑO MASONRY DE 2 COLUMNAS INDEPENDIENTES (CERO ESPACIOS MUERTOS)
-            LayoutBuilder(
-              builder: (context, constraints) {
-                final isWide = constraints.maxWidth >= 900;
-                if (isWide) {
-                  return Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+              // 3. DISEÑO MASONRY DE 2 COLUMNAS INDEPENDIENTES (CERO ESPACIOS MUERTOS)
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final isWide = constraints.maxWidth >= 900;
+                  if (isWide) {
+                    return Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        // COLUMNA IZQUIERDA (60%): Retrasos + Gráfico de Barras + Aulas/Talleres
+                        Expanded(
+                          flex: 6,
+                          child: Column(
+                            children: [
+                              _buildWhoIsLateCard(),
+                              const SizedBox(height: 20),
+                              _buildWeeklyBarChartCard(),
+                              const SizedBox(height: 20),
+                              _buildSeparatedClassroomsCard(),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 22),
+                        // COLUMNA DERECHA (40%): Pipelines Operativos + Acciones Directivas + Próximas Fechas
+                        Expanded(
+                          flex: 4,
+                          child: Column(
+                            children: [
+                              _buildOperationalPipelinesCard(),
+                              const SizedBox(height: 20),
+                              _buildQuickManagementCard(),
+                              const SizedBox(height: 20),
+                              _buildUpcomingEventsCard(),
+                            ],
+                          ),
+                        ),
+                      ],
+                    );
+                  }
+
+                  // VISTA MÓVIL / TABLET APILADA
+                  return Column(
                     children: [
-                      // COLUMNA IZQUIERDA (60%): Retrasos + Gráfico de Barras + Aulas/Talleres
-                      Expanded(
-                        flex: 6,
-                        child: Column(
-                          children: [
-                            _buildWhoIsLateCard(),
-                            const SizedBox(height: 20),
-                            _buildWeeklyBarChartCard(),
-                            const SizedBox(height: 20),
-                            _buildSeparatedClassroomsCard(),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 22),
-                      // COLUMNA DERECHA (40%): Pipelines Operativos + Acciones Directivas + Próximas Fechas
-                      Expanded(
-                        flex: 4,
-                        child: Column(
-                          children: [
-                            _buildOperationalPipelinesCard(),
-                            const SizedBox(height: 20),
-                            _buildQuickManagementCard(),
-                            const SizedBox(height: 20),
-                            _buildUpcomingEventsCard(),
-                          ],
-                        ),
-                      ),
+                      _buildWhoIsLateCard(),
+                      const SizedBox(height: 20),
+                      _buildOperationalPipelinesCard(),
+                      const SizedBox(height: 20),
+                      _buildWeeklyBarChartCard(),
+                      const SizedBox(height: 20),
+                      _buildQuickManagementCard(),
+                      const SizedBox(height: 20),
+                      _buildSeparatedClassroomsCard(),
+                      const SizedBox(height: 20),
+                      _buildUpcomingEventsCard(),
                     ],
                   );
-                }
-
-                // VISTA MÓVIL / TABLET APILADA
-                return Column(
-                  children: [
-                    _buildWhoIsLateCard(),
-                    const SizedBox(height: 20),
-                    _buildOperationalPipelinesCard(),
-                    const SizedBox(height: 20),
-                    _buildWeeklyBarChartCard(),
-                    const SizedBox(height: 20),
-                    _buildQuickManagementCard(),
-                    const SizedBox(height: 20),
-                    _buildSeparatedClassroomsCard(),
-                    const SizedBox(height: 20),
-                    _buildUpcomingEventsCard(),
-                  ],
-                );
-              },
-            ),
-          ],
+                },
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -385,12 +425,6 @@ class _AdminDashboardViewState extends State<AdminDashboardView> {
           ),
         ),
         const SizedBox(width: 12),
-        
-        // >>> AQUÍ ESTÁ EL RELOJ AL LADO DEL BOTÓN <<<
-        if (!isMobile) ...[
-          const RecreaLiveClock(),
-          const SizedBox(width: 12),
-        ],
 
         IconButton(
           onPressed: _loadAdminDashboardData,
@@ -522,27 +556,12 @@ class _AdminDashboardViewState extends State<AdminDashboardView> {
   // NUEVO: GRÁFICO DE BARRAS (ASISTENCIA SEMANAL + OCUPACIÓN POR AULA DE CLASES)
   // ===========================================================================
   Widget _buildWeeklyBarChartCard() {
-    final int totalRegular = _regularStudents.isEmpty ? 1 : _regularStudents.length;
-    final int lateCount = _lateNoticesToday.length;
-    final int onTimeToday = (_regularStudents.length - lateCount).clamp(0, 999);
-
-    // Calculamos el porcentaje real para el día actual
-    final double hoyPct = _regularStudents.isEmpty ? 0.90 : (onTimeToday / totalRegular);
-    final String hoyLabel = '${(hoyPct * 100).round()}%';
-
-    // Datos semanales de Clases (Mañana) uniformizados
-    // Datos semanales conectados a la base de datos real
     final List weeklyBars = [
-      {'day': 'Lun', 'pct': _weeklyAttendance['Lun']!, 'label': '${(_weeklyAttendance['Lun']! * 100).round()}%', 'color': RecreaTheme.turquesa},
-      {'day': 'Mar', 'pct': _weeklyAttendance['Mar']!, 'label': '${(_weeklyAttendance['Mar']! * 100).round()}%', 'color': RecreaTheme.turquesa},
-      {'day': 'Mié', 'pct': _weeklyAttendance['Mié']!, 'label': '${(_weeklyAttendance['Mié']! * 100).round()}%', 'color': RecreaTheme.verde},
-      {'day': 'Jue', 'pct': _weeklyAttendance['Jue']!, 'label': '${(_weeklyAttendance['Jue']! * 100).round()}%', 'color': RecreaTheme.turquesa},
-      {
-        'day': 'Vie',
-        'pct': hoyPct.clamp(0.15, 1.0),
-        'label': hoyLabel,
-        'color': lateCount > 0 ? RecreaTheme.amarillo : RecreaTheme.verde,
-      },
+      {'day': 'Lun', 'pct': _weeklyAttendance['Lun']!.clamp(0.08, 1.0), 'label': '${(_weeklyAttendance['Lun']! * 100).round()}%', 'color': RecreaTheme.turquesa},
+      {'day': 'Mar', 'pct': _weeklyAttendance['Mar']!.clamp(0.08, 1.0), 'label': '${(_weeklyAttendance['Mar']! * 100).round()}%', 'color': RecreaTheme.turquesa},
+      {'day': 'Mié', 'pct': _weeklyAttendance['Mié']!.clamp(0.08, 1.0), 'label': '${(_weeklyAttendance['Mié']! * 100).round()}%', 'color': RecreaTheme.verde},
+      {'day': 'Jue', 'pct': _weeklyAttendance['Jue']!.clamp(0.08, 1.0), 'label': '${(_weeklyAttendance['Jue']! * 100).round()}%', 'color': RecreaTheme.turquesa},
+      {'day': 'Vie', 'pct': _weeklyAttendance['Vie']!.clamp(0.08, 1.0), 'label': '${(_weeklyAttendance['Vie']! * 100).round()}%', 'color': RecreaTheme.verde},
     ];
 
     return Container(
@@ -1437,7 +1456,7 @@ class _AdminDashboardViewState extends State<AdminDashboardView> {
 }
 
 // =============================================================================
-// PANEL MAESTRA
+// PANEL MAESTRA (COMPLETO CON RETRASOS EN VIVO, KPIS DE AULA, QR Y RUTINA)
 // =============================================================================
 class MaestraDashboardView extends StatefulWidget {
   const MaestraDashboardView({super.key});
@@ -1448,61 +1467,207 @@ class MaestraDashboardView extends StatefulWidget {
 class _MaestraDashboardViewState extends State<MaestraDashboardView> {
   final _supabase = Supabase.instance.client;
   bool _isLoading = true;
-  
-  // AHORA SOPORTA UNA LISTA DE AULAS
+
   List<Map<String, dynamic>> _myClassrooms = [];
   Map<String, dynamic>? _selectedClassroom;
+
+  List<Map<String, dynamic>> _roomStudents = [];
+  int _presentToday = 0;
+  int _lateToday = 0;
+  int _absentToday = 0;
+  List<Map<String, dynamic>> _lateNoticesToday = [];
 
   String _timeEntry = '08:30';
   String _timeActivities = '10:00';
   String _timeBreak = '11:15';
   String _timeExit = '12:30';
+  RealtimeChannel? _maestraRealtimeChannel;
 
   @override
   void initState() {
     super.initState();
     _loadClassrooms();
+    _setupMaestraRealtime();
+  }
+
+  void _setupMaestraRealtime() {
+    try {
+      _maestraRealtimeChannel = _supabase
+          .channel('maestra_home_live_${DateTime.now().millisecondsSinceEpoch}')
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: 'agenda_entries',
+            callback: (_) {
+              if (mounted) _loadSelectedClassroomStats();
+            },
+          )
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: 'attendance',
+            callback: (_) {
+              if (mounted) _loadSelectedClassroomStats();
+            },
+          )
+          .subscribe();
+    } catch (_) {}
+  }
+
+  @override
+  void dispose() {
+    if (_maestraRealtimeChannel != null) {
+      _supabase.removeChannel(_maestraRealtimeChannel!);
+    }
+    super.dispose();
   }
 
   Future<void> _loadClassrooms() async {
     final user = _supabase.auth.currentUser;
     if (user == null) return;
+    if (_myClassrooms.isEmpty) setState(() => _isLoading = true);
+
     try {
-      // Ya no usamos maybeSingle(), traemos todas sus aulas
-      final res = await _supabase.from('classrooms').select('*').eq('teacher_id', user.id).order('id');
+      final res = await _supabase
+          .from('classrooms')
+          .select('*')
+          .eq('teacher_id', user.id)
+          .order('id');
       final list = List<Map<String, dynamic>>.from(res);
-      
+
       if (list.isNotEmpty && mounted) {
-        setState(() {
-          _myClassrooms = list;
-          _selectedClassroom = list.first;
-          _timeEntry = _selectedClassroom!['time_entry'] ?? '08:30';
-          _timeActivities = _selectedClassroom!['time_activities'] ?? '10:00';
-          _timeBreak = _selectedClassroom!['time_break'] ?? '11:15';
-          _timeExit = _selectedClassroom!['time_exit'] ?? '12:30';
-        });
+        _myClassrooms = list;
+        _selectedClassroom ??= list.first;
+        // Re-sync selected classroom object from fresh list
+        final found = list.where((r) => r['id'] == _selectedClassroom!['id']).toList();
+        _selectedClassroom = found.isNotEmpty ? found.first : list.first;
+
+        _timeEntry = _selectedClassroom!['time_entry'] ?? '08:30';
+        _timeActivities = _selectedClassroom!['time_activities'] ?? '10:00';
+        _timeBreak = _selectedClassroom!['time_break'] ?? '11:15';
+        _timeExit = _selectedClassroom!['time_exit'] ?? '12:30';
+
+        await _loadSelectedClassroomStats();
       }
     } catch (_) {}
     if (mounted) setState(() => _isLoading = false);
   }
 
+  Future<void> _loadSelectedClassroomStats() async {
+    if (_selectedClassroom == null) return;
+    final roomId = _selectedClassroom!['id'];
+    final roomName = (_selectedClassroom!['name']?.toString() ?? '').toLowerCase();
+    final todayStr = DateTime.now().toIso8601String().split('T')[0];
+    final startOfDay = DateTime(DateTime.now().year, DateTime.now().month, DateTime.now().day)
+        .toUtc()
+        .toIso8601String();
+
+    try {
+      final results = await Future.wait<dynamic>([
+        _supabase
+            .from('students')
+            .select('id, first_names, last_names, dni, allergies')
+            .eq('classroom_id', roomId)
+            .order('first_names'),
+        _supabase
+            .from('agenda_entries')
+            .select('*')
+            .eq('type', 'retraso')
+            .eq('is_signed', false)
+            .gte('created_at', startOfDay)
+            .order('created_at', ascending: false),
+      ]);
+
+      final stList = List<Map<String, dynamic>>.from(results[0] ?? []);
+      final allLate = List<Map<String, dynamic>>.from(results[1] ?? []);
+
+      int pres = 0;
+      int tard = 0;
+      int falt = 0;
+
+      if (stList.isNotEmpty) {
+        final ids = stList.map((s) => s['id'].toString()).toList();
+        final attRes = await _supabase
+            .from('attendance')
+            .select('student_id, status')
+            .eq('date', todayStr)
+            .inFilter('student_id', ids);
+
+        for (final row in attRes) {
+          final st = (row['status']?.toString() ?? '').toLowerCase();
+          if (st == 'presente') pres++;
+          if (st == 'tardanza') tard++;
+          if (st == 'falta') falt++;
+        }
+      }
+
+      final Set<String> roomStudentIdSet =
+          stList.map((s) => s['id'].toString()).toSet();
+
+      final roomLateNotices = allLate.where((l) {
+        final lStId = l['student_id']?.toString() ?? '';
+        if (lStId.isNotEmpty && roomStudentIdSet.contains(lStId)) {
+          return true;
+        }
+        final title = (l['title']?.toString() ?? '').toLowerCase();
+        if (roomName.isEmpty) return true;
+        return title.contains(roomName) ||
+            stList.any((s) {
+              final fName = (s['first_names']?.toString() ?? '').trim().toLowerCase();
+              return fName.isNotEmpty && title.contains(fName);
+            });
+      }).toList();
+
+      if (mounted) {
+        setState(() {
+          _roomStudents = stList;
+          _presentToday = pres;
+          _lateToday = tard;
+          _absentToday = falt;
+          _lateNoticesToday = roomLateNotices;
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _dismissLateNotice(int index) async {
+    final item = _lateNoticesToday[index];
+    setState(() {
+      _lateNoticesToday.removeAt(index);
+    });
+    if (item['id'] != null) {
+      try {
+        await _supabase
+            .from('agenda_entries')
+            .update({'is_signed': true})
+            .eq('id', item['id']);
+      } catch (_) {}
+    }
+  }
+
   Future<void> _pickTime(String fieldName, String currentValue) async {
     if (_selectedClassroom == null) return;
-    
+
     final parts = currentValue.split(':');
-    final initialTime = TimeOfDay(hour: int.parse(parts[0]), minute: int.parse(parts[1]));
+    final initialTime = TimeOfDay(
+      hour: int.tryParse(parts[0]) ?? 8,
+      minute: int.tryParse(parts.length > 1 ? parts[1] : '30') ?? 30,
+    );
 
     final picked = await showTimePicker(
       context: context,
       initialTime: initialTime,
       builder: (context, child) => Theme(
-        data: Theme.of(context).copyWith(colorScheme: const ColorScheme.light(primary: RecreaTheme.rosa)),
+        data: Theme.of(context).copyWith(
+          colorScheme: const ColorScheme.light(primary: RecreaTheme.rosa),
+        ),
         child: child!,
       ),
     );
 
     if (picked != null) {
-      final formattedTime = '${picked.hour.toString().padLeft(2, '0')}:${picked.minute.toString().padLeft(2, '0')}';
+      final formattedTime =
+          '${picked.hour.toString().padLeft(2, '0')}:${picked.minute.toString().padLeft(2, '0')}';
       setState(() {
         if (fieldName == 'time_entry') _timeEntry = formattedTime;
         if (fieldName == 'time_activities') _timeActivities = formattedTime;
@@ -1510,10 +1675,16 @@ class _MaestraDashboardViewState extends State<MaestraDashboardView> {
         if (fieldName == 'time_exit') _timeExit = formattedTime;
       });
 
-      await _supabase.from('classrooms').update({fieldName: formattedTime}).eq('id', _selectedClassroom!['id']);
+      await _supabase
+          .from('classrooms')
+          .update({fieldName: formattedTime})
+          .eq('id', _selectedClassroom!['id']);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Horario actualizado'), backgroundColor: RecreaTheme.verde),
+          const SnackBar(
+            content: Text('Horario de rutina actualizado en vivo para los padres.'),
+            backgroundColor: RecreaTheme.verde,
+          ),
         );
       }
     }
@@ -1521,142 +1692,653 @@ class _MaestraDashboardViewState extends State<MaestraDashboardView> {
 
   @override
   Widget build(BuildContext context) {
-    if (_isLoading) return const Center(child: CircularProgressIndicator(color: RecreaTheme.rosa));
+    if (_isLoading) {
+      return const Center(child: CircularProgressIndicator(color: RecreaTheme.rosa));
+    }
     if (_myClassrooms.isEmpty || _selectedClassroom == null) {
-      return const Center(child: Text('No tienes un aula asignada aún.', style: TextStyle(color: RecreaTheme.textoMudo)));
+      return const Center(
+        child: Text(
+          'No tienes un aula asignada aún.',
+          style: TextStyle(color: RecreaTheme.textoMudo, fontWeight: FontWeight.bold),
+        ),
+      );
     }
 
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(24),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('¡Hola, Maestra!', style: Theme.of(context).textTheme.headlineMedium),
-          
-          if (_myClassrooms.length > 1) ...[
-            const SizedBox(height: 12),
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-              decoration: BoxDecoration(
-                color: RecreaTheme.blanco,
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: RecreaTheme.bordeClaro),
-              ),
-              child: DropdownButtonHideUnderline(
-                child: DropdownButton<int>(
-                  borderRadius: BorderRadius.circular(20),
-                  dropdownColor: RecreaTheme.blanco,
-                  isExpanded: true,
-                  value: _selectedClassroom!['id'] as int,
-                  icon: const Icon(Icons.keyboard_arrow_down_rounded, color: RecreaTheme.textoMudo),
-                  items: _myClassrooms.map((room) {
-                    return DropdownMenuItem<int>(
-                      value: room['id'] as int,
-                      child: Text(room['name'].toString(), style: const TextStyle(fontWeight: FontWeight.bold, color: RecreaTheme.turquesa)),
-                    );
-                  }).toList(),
-                  onChanged: (val) {
-                    final newRoom = _myClassrooms.firstWhere((r) => r['id'] == val);
-                    setState(() {
-                      _selectedClassroom = newRoom;
-                      _timeEntry = newRoom['time_entry'] ?? '08:30';
-                      _timeActivities = newRoom['time_activities'] ?? '10:00';
-                      _timeBreak = newRoom['time_break'] ?? '11:15';
-                      _timeExit = newRoom['time_exit'] ?? '12:30';
-                    });
-                  },
-                ),
-              ),
-            ),
-          ] else ...[
-            Text('Aula asignada: ${_selectedClassroom!['name']}', style: const TextStyle(color: RecreaTheme.textoMudo, fontSize: 16)),
-          ],
-          
-          const SizedBox(height: 24),
+    final isMobile = MediaQuery.of(context).size.width < 700;
 
-          // TARJETA PARA ESCANEAR QR DE ASISTENCIA
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(20),
-            decoration: BoxDecoration(
-              color: RecreaTheme.turquesa,
-              borderRadius: BorderRadius.circular(24),
-            ),
-            child: Row(
+    return RefreshIndicator(
+      color: RecreaTheme.rosa,
+      onRefresh: _loadClassrooms,
+      child: SingleChildScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: EdgeInsets.fromLTRB(isMobile ? 20 : 32, 24, isMobile ? 20 : 32, 36),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // 1. CABECERA + SELECTOR DE AULA
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: RecreaTheme.blanco.withValues(alpha: 0.2),
-                    borderRadius: BorderRadius.circular(16),
-                  ),
-                  child: const Icon(Icons.qr_code_scanner_rounded, color: RecreaTheme.blanco, size: 32),
-                ),
-                const SizedBox(width: 16),
-                const Expanded(
+                Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'Control de Asistencia',
-                        style: TextStyle(color: RecreaTheme.blanco, fontSize: 18, fontWeight: FontWeight.w900),
+                        '¡Hola, Maestra!',
+                        style: Theme.of(context).textTheme.headlineMedium?.copyWith(
+                              fontSize: isMobile ? 24 : 28,
+                              fontWeight: FontWeight.w900,
+                            ),
                       ),
-                      Text(
-                        'Escanea el carnet QR de los niños al ingresar',
-                        style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.w600),
-                      ),
+                      if (_myClassrooms.length == 1)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 4),
+                          child: Text(
+                            'Aula a cargo: ${_selectedClassroom!['name']}',
+                            style: const TextStyle(
+                              color: RecreaTheme.rosa,
+                              fontWeight: FontWeight.w800,
+                              fontSize: 15,
+                            ),
+                          ),
+                        ),
                     ],
                   ),
                 ),
-                const SizedBox(width: 12),
-                ElevatedButton(
-                  style: ElevatedButton.styleFrom(
+                IconButton(
+                  onPressed: _loadClassrooms,
+                  tooltip: 'Actualizar panel',
+                  style: IconButton.styleFrom(
                     backgroundColor: RecreaTheme.blanco,
-                    foregroundColor: RecreaTheme.turquesa,
-                    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      side: const BorderSide(color: RecreaTheme.bordeClaro),
+                    ),
                   ),
-                  onPressed: () {
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(builder: (_) => const QRScannerView()),
-                    );
-                  },
-                  child: const Text('Escanear', style: TextStyle(fontWeight: FontWeight.w900)),
+                  icon: const Icon(Icons.refresh_rounded, color: RecreaTheme.rosa),
                 ),
               ],
             ),
-          ),
 
-          const SizedBox(height: 24),
-          Container(
-            padding: const EdgeInsets.all(24),
-            decoration: BoxDecoration(
-              color: RecreaTheme.blanco,
-              borderRadius: BorderRadius.circular(28),
-              border: Border.all(color: RecreaTheme.bordeClaro),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Row(
+            if (_myClassrooms.length > 1) ...[
+              const SizedBox(height: 14),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: _myClassrooms.map((room) {
+                    final isSelected = room['id'] == _selectedClassroom!['id'];
+                    return Padding(
+                      padding: const EdgeInsets.only(right: 10),
+                      child: InkWell(
+                        onTap: () async {
+                          if (isSelected) return;
+                          setState(() {
+                            _selectedClassroom = room;
+                            _timeEntry = room['time_entry'] ?? '08:30';
+                            _timeActivities = room['time_activities'] ?? '10:00';
+                            _timeBreak = room['time_break'] ?? '11:15';
+                            _timeExit = room['time_exit'] ?? '12:30';
+                          });
+                          await _loadSelectedClassroomStats();
+                        },
+                        borderRadius: BorderRadius.circular(16),
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 200),
+                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                          decoration: BoxDecoration(
+                            color: isSelected ? RecreaTheme.rosa : RecreaTheme.blanco,
+                            borderRadius: BorderRadius.circular(16),
+                            border: Border.all(
+                              color: isSelected ? RecreaTheme.rosa : RecreaTheme.bordeClaro,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.school_rounded,
+                                size: 16,
+                                color: isSelected ? RecreaTheme.blanco : RecreaTheme.rosa,
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                room['name'].toString(),
+                                style: TextStyle(
+                                  fontWeight: FontWeight.w900,
+                                  fontSize: 13,
+                                  color: isSelected ? RecreaTheme.blanco : RecreaTheme.oscuro,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ),
+            ],
+            const SizedBox(height: 20),
+
+            // 2. KPIS DEL AULA HOY
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final cols = constraints.maxWidth > 900
+                    ? 4
+                    : (constraints.maxWidth > 520 ? 2 : 2);
+                return GridView.count(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  crossAxisCount: cols,
+                  crossAxisSpacing: 14,
+                  mainAxisSpacing: 14,
+                  mainAxisExtent: 96,
                   children: [
-                    Icon(Icons.schedule_rounded, color: RecreaTheme.rosa),
-                    SizedBox(width: 8),
-                    Text('Configurar Horario y Rutina', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: RecreaTheme.oscuro)),
+                    _buildTeacherKpi(
+                      title: 'Mis Alumnos',
+                      value: '${_roomStudents.length}',
+                      subtitle: _selectedClassroom!['name'].toString(),
+                      icon: Icons.groups_rounded,
+                      color: RecreaTheme.turquesa,
+                      onTap: () => context.go('/attendance'),
+                    ),
+                    _buildTeacherKpi(
+                      title: 'Presentes Hoy',
+                      value: '$_presentToday',
+                      subtitle: 'En el aula',
+                      icon: Icons.check_circle_rounded,
+                      color: RecreaTheme.verde,
+                      onTap: () => context.go('/attendance'),
+                    ),
+                    _buildTeacherKpi(
+                      title: 'Tardanzas / Avisos',
+                      value: '${_lateToday + _lateNoticesToday.length}',
+                      subtitle: '${_lateNoticesToday.length} por llegar',
+                      icon: Icons.schedule_rounded,
+                      color: RecreaTheme.amarillo,
+                      onTap: () => context.go('/attendance'),
+                    ),
+                    _buildTeacherKpi(
+                      title: 'Faltas Hoy',
+                      value: '$_absentToday',
+                      subtitle: 'Toca para pasar lista',
+                      icon: Icons.fact_check_rounded,
+                      color: RecreaTheme.rosa,
+                      onTap: () => context.go('/attendance'),
+                    ),
+                  ],
+                );
+              },
+            ),
+            const SizedBox(height: 22),
+
+            // 3. BANNER PRINCIPAL QR + ACCESOS RÁPIDOS
+            _buildQrBannerCard(),
+            const SizedBox(height: 22),
+
+            // 4. MASONRY 2 COLUMNAS EN WEB / APILADO EN CELULAR
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final isWide = constraints.maxWidth >= 900;
+                if (isWide) {
+                  return Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        flex: 6,
+                        child: Column(
+                          children: [
+                            _buildTeacherLateNoticesCard(),
+                            const SizedBox(height: 20),
+                            _buildTeacherQuickActionsCard(),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 22),
+                      Expanded(
+                        flex: 5,
+                        child: _buildRoutineConfigCard(),
+                      ),
+                    ],
+                  );
+                }
+                return Column(
+                  children: [
+                    _buildTeacherLateNoticesCard(),
+                    const SizedBox(height: 20),
+                    _buildTeacherQuickActionsCard(),
+                    const SizedBox(height: 20),
+                    _buildRoutineConfigCard(),
+                  ],
+                );
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTeacherKpi({
+    required String title,
+    required String value,
+    required String subtitle,
+    required IconData icon,
+    required Color color,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(22),
+      child: Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: RecreaTheme.blanco,
+          borderRadius: BorderRadius.circular(22),
+          border: Border.all(color: RecreaTheme.bordeClaro, width: 1.2),
+        ),
+        child: Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: color.withValues(alpha: 0.15),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Icon(icon, color: color, size: 22),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Text(
+                    title,
+                    style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: RecreaTheme.textoMudo),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  Text(
+                    value,
+                    style: const TextStyle(fontSize: 21, fontWeight: FontWeight.w900, color: RecreaTheme.oscuro, height: 1.15),
+                  ),
+                  Text(
+                    subtitle,
+                    style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: color),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildQrBannerCard() {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        gradient: const LinearGradient(
+          colors: [RecreaTheme.turquesa, Color(0xFF1CB5F5)],
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ),
+        borderRadius: BorderRadius.circular(26),
+        boxShadow: [
+          BoxShadow(
+            color: RecreaTheme.turquesa.withValues(alpha: 0.25),
+            blurRadius: 18,
+            offset: const Offset(0, 8),
+          ),
+        ],
+      ),
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 16,
+        runSpacing: 14,
+        children: [
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: RecreaTheme.blanco.withValues(alpha: 0.22),
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: const Icon(Icons.qr_code_scanner_rounded, color: RecreaTheme.blanco, size: 32),
+              ),
+              const SizedBox(width: 16),
+              const Flexible(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Control de Asistencia con Pase Express',
+                      style: TextStyle(color: RecreaTheme.blanco, fontSize: 18, fontWeight: FontWeight.w900),
+                    ),
+                    Text(
+                      'Escanea el QR o digita el DNI del alumno al ingresar al aula',
+                      style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600),
+                    ),
                   ],
                 ),
-                const SizedBox(height: 8),
-                const Text('Esta rutina se reflejará en tiempo real en la aplicación de los padres.', style: TextStyle(color: RecreaTheme.textoMudo)),
-                const SizedBox(height: 24),
-                _buildTimeEditor('1. Hora de Ingreso', _timeEntry, 'time_entry', RecreaTheme.verde, Icons.login_rounded),
-                _buildTimeEditor('2. Inicio de Actividades', _timeActivities, 'time_activities', RecreaTheme.turquesa, Icons.extension_rounded),
-                _buildTimeEditor('3. Receso / Lonchera', _timeBreak, 'time_break', RecreaTheme.amarillo, Icons.fastfood_rounded),
-                _buildTimeEditor('4. Hora de Salida', _timeExit, 'time_exit', RecreaTheme.rosa, Icons.logout_rounded),
+              ),
+            ],
+          ),
+          ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: RecreaTheme.blanco,
+              foregroundColor: RecreaTheme.turquesa,
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+            ),
+            onPressed: () async {
+              await Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const QRScannerView()),
+              );
+              _loadSelectedClassroomStats();
+            },
+            icon: const Icon(Icons.center_focus_strong_rounded, size: 20),
+            label: const Text('Escanear QR / DNI', style: TextStyle(fontWeight: FontWeight.w900)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTeacherLateNoticesCard() {
+    return Container(
+      padding: const EdgeInsets.all(22),
+      decoration: BoxDecoration(
+        color: RecreaTheme.blanco,
+        borderRadius: BorderRadius.circular(28),
+        border: Border.all(color: RecreaTheme.bordeClaro, width: 1.2),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Expanded(
+                child: Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: RecreaTheme.amarilloSuave,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const Icon(Icons.directions_run_rounded, color: RecreaTheme.amarillo, size: 20),
+                    ),
+                    const SizedBox(width: 12),
+                    const Expanded(
+                      child: Text(
+                        'Avisos de Retraso de Padres (Hoy)',
+                        style: TextStyle(fontSize: 16.5, fontWeight: FontWeight.w900, color: RecreaTheme.oscuro),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: _lateNoticesToday.isEmpty ? RecreaTheme.verdeSuave : RecreaTheme.amarilloSuave,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  '${_lateNoticesToday.length} activos',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w900,
+                    color: _lateNoticesToday.isEmpty ? Colors.green[800] : Colors.orange[900],
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          if (_lateNoticesToday.isEmpty)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 16),
+              decoration: BoxDecoration(
+                color: RecreaTheme.fondoBase,
+                borderRadius: BorderRadius.circular(18),
+              ),
+              child: const Row(
+                children: [
+                  Icon(Icons.check_circle_outline_rounded, color: RecreaTheme.verde, size: 22),
+                  SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      'Ningún apoderado de tu aula ha reportado demora hoy.',
+                      style: TextStyle(fontWeight: FontWeight.bold, color: RecreaTheme.textoMudo, fontSize: 13),
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else
+            ...List.generate(_lateNoticesToday.length, (index) {
+              final item = _lateNoticesToday[index];
+              final String studentTitle = item['title']?.toString() ?? 'Alumno';
+              final String detail = item['content']?.toString() ?? '+10m';
+              final String parent = item['author']?.toString() ?? 'Apoderado';
+              final String timeStr = item['created_at'] != null
+                  ? DateFormat('hh:mm a').format(DateTime.parse(item['created_at'].toString()).toLocal())
+                  : 'Hoy';
+
+              return Container(
+                margin: const EdgeInsets.only(bottom: 10),
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                decoration: BoxDecoration(
+                  color: RecreaTheme.amarilloSuave.withValues(alpha: 0.45),
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: RecreaTheme.amarillo.withValues(alpha: 0.35)),
+                ),
+                child: Row(
+                  children: [
+                    CircleAvatar(
+                      radius: 18,
+                      backgroundColor: RecreaTheme.amarillo,
+                      child: Text(
+                        studentTitle.isNotEmpty ? studentTitle[0].toUpperCase() : 'A',
+                        style: const TextStyle(color: RecreaTheme.blanco, fontWeight: FontWeight.w900),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            studentTitle,
+                            style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 13.5, color: RecreaTheme.oscuro),
+                          ),
+                          Text(
+                            '$detail • Avisó: $parent ($timeStr)',
+                            style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: Colors.orange[900]),
+                          ),
+                        ],
+                      ),
+                    ),
+                    TextButton.icon(
+                      style: TextButton.styleFrom(
+                        foregroundColor: RecreaTheme.oscuro,
+                        backgroundColor: RecreaTheme.blanco,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                      ),
+                      onPressed: () => _dismissLateNotice(index),
+                      icon: const Icon(Icons.done_rounded, size: 15, color: RecreaTheme.verde),
+                      label: const Text('Enterada', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                    ),
+                  ],
+                ),
+              );
+            }),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTeacherQuickActionsCard() {
+    return Container(
+      padding: const EdgeInsets.all(22),
+      decoration: BoxDecoration(
+        color: RecreaTheme.blanco,
+        borderRadius: BorderRadius.circular(28),
+        border: Border.all(color: RecreaTheme.bordeClaro, width: 1.2),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: RecreaTheme.turquesaSuave,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: const Icon(Icons.flash_on_rounded, color: RecreaTheme.turquesa, size: 20),
+              ),
+              const SizedBox(width: 10),
+              const Text(
+                'Gestión Rápida de Aula',
+                style: TextStyle(fontSize: 16.5, fontWeight: FontWeight.w900, color: RecreaTheme.oscuro),
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          IntrinsicHeight(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(
+                  child: _buildQuickTeacherButton(
+                    icon: Icons.fact_check_rounded,
+                    label: 'Pasar Lista\nManual',
+                    color: RecreaTheme.verde,
+                    onTap: () => context.go('/attendance'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: _buildQuickTeacherButton(
+                    icon: Icons.edit_note_rounded,
+                    label: 'Enviar Nota\nde Agenda',
+                    color: RecreaTheme.rosa,
+                    onTap: () => context.go('/agenda'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: _buildQuickTeacherButton(
+                    icon: Icons.backpack_rounded,
+                    label: 'Checklist\nde Útiles',
+                    color: RecreaTheme.turquesa,
+                    onTap: () => context.go('/supplies'),
+                  ),
+                ),
               ],
             ),
           ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildQuickTeacherButton({
+    required IconData icon,
+    required String label,
+    required Color color,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(18),
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 6),
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: 0.1),
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: color.withValues(alpha: 0.25)),
+        ),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, color: color, size: 25),
+            const SizedBox(height: 8),
+            Text(
+              label,
+              textAlign: TextAlign.center,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w900,
+                color: RecreaTheme.oscuro,
+                height: 1.2,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildRoutineConfigCard() {
+    return Container(
+      padding: const EdgeInsets.all(24),
+      decoration: BoxDecoration(
+        color: RecreaTheme.blanco,
+        borderRadius: BorderRadius.circular(28),
+        border: Border.all(color: RecreaTheme.bordeClaro, width: 1.2),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: RecreaTheme.rosaSuave,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: const Icon(Icons.schedule_rounded, color: RecreaTheme.rosa, size: 20),
+              ),
+              const SizedBox(width: 10),
+              const Expanded(
+                child: Text(
+                  'Horario y Rutina Diaria',
+                  style: TextStyle(fontSize: 16.5, fontWeight: FontWeight.w900, color: RecreaTheme.oscuro),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'Toca cualquier hora para ajustarla. Se actualiza en vivo en el Inicio y Calendario de los padres.',
+            style: TextStyle(color: RecreaTheme.textoMudo, fontSize: 12.5),
+          ),
+          const SizedBox(height: 18),
+          _buildTimeEditor('1. Hora de Ingreso', _timeEntry, 'time_entry', RecreaTheme.verde, Icons.login_rounded),
+          _buildTimeEditor('2. Inicio de Actividades', _timeActivities, 'time_activities', RecreaTheme.turquesa, Icons.extension_rounded),
+          _buildTimeEditor('3. Receso / Lonchera', _timeBreak, 'time_break', RecreaTheme.amarillo, Icons.fastfood_rounded),
+          _buildTimeEditor('4. Hora de Salida', _timeExit, 'time_exit', RecreaTheme.rosa, Icons.logout_rounded),
         ],
       ),
     );
@@ -1666,19 +2348,40 @@ class _MaestraDashboardViewState extends State<MaestraDashboardView> {
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      decoration: BoxDecoration(color: RecreaTheme.fondoBase, borderRadius: BorderRadius.circular(16)),
+      decoration: BoxDecoration(
+        color: RecreaTheme.fondoBase,
+        borderRadius: BorderRadius.circular(16),
+      ),
       child: Row(
         children: [
-          Icon(icon, color: color, size: 24),
+          Icon(icon, color: color, size: 22),
           const SizedBox(width: 12),
-          Expanded(child: Text(label, style: const TextStyle(fontWeight: FontWeight.bold, color: RecreaTheme.oscuro))),
+          Expanded(
+            child: Text(
+              label,
+              style: const TextStyle(fontWeight: FontWeight.bold, color: RecreaTheme.oscuro, fontSize: 13.5),
+            ),
+          ),
           InkWell(
             onTap: () => _pickTime(dbField, timeValue),
             borderRadius: BorderRadius.circular(12),
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              decoration: BoxDecoration(color: color.withValues(alpha: 0.15), borderRadius: BorderRadius.circular(12)),
-              child: Text(timeValue, style: TextStyle(fontWeight: FontWeight.w900, color: color, fontSize: 16)),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              decoration: BoxDecoration(
+                color: color.withValues(alpha: 0.15),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    timeValue,
+                    style: TextStyle(fontWeight: FontWeight.w900, color: color, fontSize: 15),
+                  ),
+                  const SizedBox(width: 6),
+                  Icon(Icons.edit_rounded, size: 14, color: color),
+                ],
+              ),
             ),
           ),
         ],

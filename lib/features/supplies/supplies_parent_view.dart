@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../core/constants/app_theme.dart';
+import '../../core/utils/error_translator.dart';
 import '../../core/widgets/auto_collapse_fab.dart';
 
 class SuppliesParentView extends StatefulWidget {
@@ -65,7 +66,7 @@ class _SuppliesParentViewState extends State<SuppliesParentView> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Error al cargar útiles: $e'),
+            content: Text(ErrorTranslator.translate(e, fallback: 'No se pudo cargar la lista de útiles.')),
             backgroundColor: RecreaTheme.rosa,
           ),
         );
@@ -248,7 +249,7 @@ class _SuppliesParentViewState extends State<SuppliesParentView> {
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error al guardar: $e'), backgroundColor: RecreaTheme.rosa),
+          SnackBar(content: Text(ErrorTranslator.translate(e, fallback: 'No se pudieron guardar los cambios.')), backgroundColor: RecreaTheme.rosa),
         );
       }
     } finally {
@@ -295,7 +296,7 @@ class _SuppliesParentViewState extends State<SuppliesParentView> {
         });
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Error: $e'), backgroundColor: RecreaTheme.rosa),
+            SnackBar(content: Text(ErrorTranslator.translate(e, fallback: 'No se pudo actualizar el útil.')), backgroundColor: RecreaTheme.rosa),
           );
         }
       } finally {
@@ -384,7 +385,7 @@ class _SuppliesParentViewState extends State<SuppliesParentView> {
               } catch (e) {
                 if (mounted) {
                   ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(content: Text('Error: $e'), backgroundColor: RecreaTheme.rosa),
+                    SnackBar(content: Text(ErrorTranslator.translate(e, fallback: 'No se pudo actualizar el útil.')), backgroundColor: RecreaTheme.rosa),
                   );
                 }
               } finally {
@@ -460,113 +461,233 @@ class _SuppliesParentViewState extends State<SuppliesParentView> {
     final String childName = '${_myChild!['first_names']} ${_myChild!['last_names']}';
     final String roomName = _myChild!['classrooms']?['name'] ?? 'Aula';
 
-    return SingleChildScrollView(
-      padding: EdgeInsets.all(isDesktop ? 24 : 16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (isDesktop) ...[
-            const Text(
-              'Útiles',
-              style: TextStyle(fontSize: 24, fontWeight: FontWeight.w900, color: RecreaTheme.oscuro),
+    return RefreshIndicator(
+      color: RecreaTheme.turquesa,
+      onRefresh: _initializeModule,
+      child: SingleChildScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: EdgeInsets.all(isDesktop ? 32 : 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '$childName • $roomName',
+              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: RecreaTheme.turquesa),
             ),
-            const SizedBox(height: 4),
-          ],
-          Text(
-            '$childName • $roomName',
-            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: RecreaTheme.turquesa),
-          ),
-          const SizedBox(height: 14),
-          Container(
-            padding: const EdgeInsets.all(18),
-            decoration: BoxDecoration(
-              color: RecreaTheme.blanco,
-              borderRadius: BorderRadius.circular(24),
-              border: Border.all(color: RecreaTheme.bordeClaro),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text(
-                      '$delivered de $total entregados',
-                      style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 15, color: RecreaTheme.oscuro),
-                    ),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            const SizedBox(height: 14),
+            if (isDesktop)
+              Row(
+                children: [
+                  Expanded(
+                    flex: 6,
+                    child: Container(
+                      padding: const EdgeInsets.all(18),
                       decoration: BoxDecoration(
-                        color: pending == 0 ? RecreaTheme.verdeSuave : RecreaTheme.amarilloSuave,
-                        borderRadius: BorderRadius.circular(10),
+                        color: RecreaTheme.blanco,
+                        borderRadius: BorderRadius.circular(24),
+                        border: Border.all(color: RecreaTheme.bordeClaro),
                       ),
-                      child: Text(
-                        pending == 0 ? 'Completo' : 'Faltan $pending',
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w900,
-                          color: pending == 0 ? Colors.green[800] : Colors.orange[900],
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text(
+                                '$delivered de $total entregados',
+                                style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 15, color: RecreaTheme.oscuro),
+                              ),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                decoration: BoxDecoration(
+                                  color: pending == 0 ? RecreaTheme.verdeSuave : RecreaTheme.amarilloSuave,
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Text(
+                                  pending == 0 ? 'Completo' : 'Faltan $pending',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w900,
+                                    color: pending == 0 ? Colors.green[800] : Colors.orange[900],
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 12),
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(10),
+                            child: LinearProgressIndicator(
+                              value: progress,
+                              minHeight: 10,
+                              backgroundColor: RecreaTheme.fondoBase,
+                              color: pending == 0 ? RecreaTheme.verde : RecreaTheme.turquesa,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 20),
+                  Expanded(
+                    flex: 4,
+                    child: Container(
+                      height: 78,
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: RecreaTheme.blanco,
+                        borderRadius: BorderRadius.circular(24),
+                        border: Border.all(color: RecreaTheme.bordeClaro),
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: _buildSegmentButton(
+                              label: 'Todos ($total)',
+                              isSelected: _parentFilter == 'todos',
+                              activeColor: RecreaTheme.turquesa,
+                              onTap: () => setState(() => _parentFilter = 'todos'),
+                            ),
+                          ),
+                          Expanded(
+                            child: _buildSegmentButton(
+                              label: 'Faltan ($pending)',
+                              isSelected: _parentFilter == 'pendientes',
+                              activeColor: RecreaTheme.amarillo,
+                              onTap: () => setState(() => _parentFilter = 'pendientes'),
+                            ),
+                          ),
+                          Expanded(
+                            child: _buildSegmentButton(
+                              label: 'Listos ($delivered)',
+                              isSelected: _parentFilter == 'entregados',
+                              activeColor: RecreaTheme.verde,
+                              onTap: () => setState(() => _parentFilter = 'entregados'),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              )
+            else ...[
+              Container(
+                padding: const EdgeInsets.all(18),
+                decoration: BoxDecoration(
+                  color: RecreaTheme.blanco,
+                  borderRadius: BorderRadius.circular(24),
+                  border: Border.all(color: RecreaTheme.bordeClaro),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          '$delivered de $total entregados',
+                          style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 15, color: RecreaTheme.oscuro),
                         ),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: pending == 0 ? RecreaTheme.verdeSuave : RecreaTheme.amarilloSuave,
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Text(
+                            pending == 0 ? 'Completo' : 'Faltan $pending',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w900,
+                              color: pending == 0 ? Colors.green[800] : Colors.orange[900],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: LinearProgressIndicator(
+                        value: progress,
+                        minHeight: 10,
+                        backgroundColor: RecreaTheme.fondoBase,
+                        color: pending == 0 ? RecreaTheme.verde : RecreaTheme.turquesa,
                       ),
                     ),
                   ],
                 ),
-                const SizedBox(height: 12),
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(10),
-                  child: LinearProgressIndicator(
-                    value: progress,
-                    minHeight: 10,
-                    backgroundColor: RecreaTheme.fondoBase,
-                    color: pending == 0 ? RecreaTheme.verde : RecreaTheme.turquesa,
-                  ),
+              ),
+              const SizedBox(height: 14),
+              Container(
+                padding: const EdgeInsets.all(4),
+                decoration: BoxDecoration(
+                  color: RecreaTheme.blanco,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: RecreaTheme.bordeClaro),
                 ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 14),
-          Container(
-            padding: const EdgeInsets.all(4),
-            decoration: BoxDecoration(
-              color: RecreaTheme.blanco,
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: RecreaTheme.bordeClaro),
-            ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: _buildSegmentButton(
-                    label: 'Todos ($total)',
-                    isSelected: _parentFilter == 'todos',
-                    activeColor: RecreaTheme.turquesa,
-                    onTap: () => setState(() => _parentFilter = 'todos'),
-                  ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: _buildSegmentButton(
+                        label: 'Todos ($total)',
+                        isSelected: _parentFilter == 'todos',
+                        activeColor: RecreaTheme.turquesa,
+                        onTap: () => setState(() => _parentFilter = 'todos'),
+                      ),
+                    ),
+                    Expanded(
+                      child: _buildSegmentButton(
+                        label: 'Faltan ($pending)',
+                        isSelected: _parentFilter == 'pendientes',
+                        activeColor: RecreaTheme.amarillo,
+                        onTap: () => setState(() => _parentFilter = 'pendientes'),
+                      ),
+                    ),
+                    Expanded(
+                      child: _buildSegmentButton(
+                        label: 'Listos ($delivered)',
+                        isSelected: _parentFilter == 'entregados',
+                        activeColor: RecreaTheme.verde,
+                        onTap: () => setState(() => _parentFilter = 'entregados'),
+                      ),
+                    ),
+                  ],
                 ),
-                Expanded(
-                  child: _buildSegmentButton(
-                    label: 'Faltan ($pending)',
-                    isSelected: _parentFilter == 'pendientes',
-                    activeColor: RecreaTheme.amarillo,
-                    onTap: () => setState(() => _parentFilter = 'pendientes'),
-                  ),
-                ),
-                Expanded(
-                  child: _buildSegmentButton(
-                    label: 'Listos ($delivered)',
-                    isSelected: _parentFilter == 'entregados',
-                    activeColor: RecreaTheme.verde,
-                    onTap: () => setState(() => _parentFilter = 'entregados'),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 14),
-          ...filteredSupplies.map(
-            (item) => _buildSupplyItemTile(Map.from(item), isReadOnly: true),
-          ),
-        ],
+              ),
+            ],
+            const SizedBox(height: 18),
+            if (isDesktop)
+              _buildDesktopTwoColumnSuppliesList(filteredSupplies)
+            else
+              ...filteredSupplies.map(
+                (item) => _buildSupplyItemTile(Map.from(item), isReadOnly: true),
+              ),
+          ],
+        ),
       ),
+    );
+  }
+
+  Widget _buildDesktopTwoColumnSuppliesList(List suppliesList) {
+    final List<Widget> leftCol = [];
+    final List<Widget> rightCol = [];
+    for (int i = 0; i < suppliesList.length; i++) {
+      final w = _buildSupplyItemTile(Map.from(suppliesList[i]), isReadOnly: true);
+      if (i % 2 == 0) {
+        leftCol.add(w);
+      } else {
+        rightCol.add(w);
+      }
+    }
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(child: Column(children: leftCol)),
+        const SizedBox(width: 16),
+        Expanded(child: Column(children: rightCol)),
+      ],
     );
   }
 
@@ -607,7 +728,7 @@ class _SuppliesParentViewState extends State<SuppliesParentView> {
       return true;
     }).toList();
 
-    final double hPad = isDesktop ? 24 : 16;
+    final double hPad = isDesktop ? 32 : 16;
 
     return CustomScrollView(
       slivers: [
@@ -617,13 +738,6 @@ class _SuppliesParentViewState extends State<SuppliesParentView> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                if (isDesktop) ...[
-                  const Text(
-                    'Útiles',
-                    style: TextStyle(fontSize: 24, fontWeight: FontWeight.w900, color: RecreaTheme.oscuro),
-                  ),
-                  const SizedBox(height: 14),
-                ],
                 if (_classrooms.isNotEmpty) ...[
                   SingleChildScrollView(
                     scrollDirection: Axis.horizontal,
@@ -739,6 +853,13 @@ class _SuppliesParentViewState extends State<SuppliesParentView> {
               ),
             ),
           )
+        else if (isDesktop)
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 96),
+            sliver: SliverToBoxAdapter(
+              child: _buildDesktopTwoColumnStudentsGrid(filteredStudents),
+            ),
+          )
         else
           SliverPadding(
             padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 96),
@@ -754,6 +875,30 @@ class _SuppliesParentViewState extends State<SuppliesParentView> {
               ),
             ),
           ),
+      ],
+    );
+  }
+
+  Widget _buildDesktopTwoColumnStudentsGrid(List studentsList) {
+    final List<Widget> leftCol = [];
+    final List<Widget> rightCol = [];
+    for (int i = 0; i < studentsList.length; i++) {
+      final Map student = Map.from(studentsList[i]);
+      final String stId = student['id'].toString();
+      final List supplies = _suppliesByStudent[stId] ?? [];
+      final w = _buildStudentSuppliesAccordion(student, supplies);
+      if (i % 2 == 0) {
+        leftCol.add(w);
+      } else {
+        rightCol.add(w);
+      }
+    }
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(child: Column(children: leftCol)),
+        const SizedBox(width: 18),
+        Expanded(child: Column(children: rightCol)),
       ],
     );
   }

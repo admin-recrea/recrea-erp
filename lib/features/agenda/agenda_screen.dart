@@ -1,13 +1,18 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+import 'package:recrea_app/core/network/cloudinary_service.dart';
 import 'package:recrea_app/core/widgets/auto_collapse_fab.dart';
+import 'package:recrea_app/core/widgets/media_preview_dialog.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/constants/app_theme.dart';
+import '../../core/utils/error_translator.dart';
 
 class AgendaScreen extends StatefulWidget {
-  const AgendaScreen({super.key});
+  final String? focusEntryId;
+  const AgendaScreen({super.key, this.focusEntryId});
 
   @override
   State<AgendaScreen> createState() => _AgendaScreenState();
@@ -19,60 +24,267 @@ class _AgendaScreenState extends State<AgendaScreen> {
   String _role = 'padre';
   String _filterType = 'todos'; // 'todos', 'anotacion', 'comunicado'
 
-  // Respaldo en memoria de sesión para que las firmas persistan al cambiar de pestaña
-  // ANTES: static final Set<String> _signedIdsCache = {'demo-3'};
-  // AHORA:
   static final Set<String> _signedIdsCache = {};
   Map<String, Set<String>> _signaturesByEntry = {}; // entry_id -> Set<parent_id>
-  List<Map<String, dynamic>> _allParents = []; // Lista de padres con su hijo y teléfono
-  static List<Map<String, dynamic>>? _cachedDemoItems;
+  List<Map<String, dynamic>> _allParents = [];
 
   List<Map<String, dynamic>> _items = [];
   List<Map<String, dynamic>> _students = [];
+  RealtimeChannel? _agendaRealtimeChannel;
+
+  final Map<String, GlobalKey> _entryCardKeys = {};
+  String? _highlightedEntryId;
+  Timer? _highlightTimer;
+
+  static const String _imgTagPrefix = '[IMG:';
+  static const String _imgTagSuffix = ']';
+  static const String _remTagPrefix = '[REM:';
+  static const String _remTagSuffix = ']';
 
   @override
   void initState() {
     super.initState();
+    _highlightedEntryId = widget.focusEntryId;
     _loadAgendaData();
+    _setupAgendaRealtime();
   }
-  Future<void> _sendReminderToParent(Map<String, dynamic> entry, Map<String, dynamic> parent, {bool openWhatsApp = false}) async {
+
+  @override
+  void didUpdateWidget(covariant AgendaScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.focusEntryId != null &&
+        widget.focusEntryId!.isNotEmpty &&
+        widget.focusEntryId != oldWidget.focusEntryId) {
+      _activateEntryFocus(widget.focusEntryId!);
+    } else if (widget.focusEntryId != null && widget.focusEntryId!.isNotEmpty) {
+      _activateEntryFocus(widget.focusEntryId!);
+    }
+  }
+
+  void _activateEntryFocus(String entryId) {
+    _highlightTimer?.cancel();
+    setState(() {
+      _filterType = 'todos';
+      _highlightedEntryId = entryId;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scrollToFocusedEntry(entryId);
+    });
+    _highlightTimer = Timer(const Duration(seconds: 7), () {
+      if (mounted && _highlightedEntryId == entryId) {
+        setState(() => _highlightedEntryId = null);
+      }
+    });
+  }
+
+  void _scrollToFocusedEntry(String entryId) {
+    final key = _entryCardKeys[entryId];
+    final ctx = key?.currentContext;
+    if (ctx != null) {
+      Scrollable.ensureVisible(
+        ctx,
+        duration: const Duration(milliseconds: 450),
+        curve: Curves.easeOutCubic,
+        alignment: 0.12,
+      );
+    }
+  }
+
+  void _setupAgendaRealtime() {
+    try {
+      _agendaRealtimeChannel = _supabase
+          .channel('agenda_live_sync_${DateTime.now().millisecondsSinceEpoch}')
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: 'agenda_entries',
+            callback: (_) {
+              if (mounted) _loadAgendaData();
+            },
+          )
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: 'agenda_signatures',
+            callback: (_) {
+              if (mounted) _loadAgendaData();
+            },
+          )
+          .subscribe();
+    } catch (_) {}
+  }
+
+  @override
+  void dispose() {
+    _highlightTimer?.cancel();
+    if (_agendaRealtimeChannel != null) {
+      _supabase.removeChannel(_agendaRealtimeChannel!);
+    }
+    super.dispose();
+  }
+
+  String? _extractImageUrl(Map<String, dynamic> item) {
+    final direct = item['image_url']?.toString();
+    if (direct != null && direct.isNotEmpty) return direct;
+
+    final rawContent = item['content']?.toString() ?? '';
+    final idx = rawContent.indexOf(_imgTagPrefix);
+    if (idx != -1) {
+      final endIdx = rawContent.indexOf(_imgTagSuffix, idx);
+      if (endIdx != -1) {
+        return rawContent.substring(idx + _imgTagPrefix.length, endIdx).trim();
+      }
+    }
+    return null;
+  }
+
+  String _cleanContentText(Map<String, dynamic> item) {
+    String rawContent = item['content']?.toString() ?? '';
+    rawContent = rawContent.replaceAll(RegExp(r'\[IMG:.*?\]'), '');
+    rawContent = rawContent.replaceAll(RegExp(r'\[REM:.*?\]'), '');
+    return rawContent.trim();
+  }
+
+  String _appendReminderPing(String rawContent, String targetIdsCsv) {
+    final cleaned = rawContent.replaceAll(RegExp(r'\[REM:.*?\]'), '').trimRight();
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    return '$cleaned\n$_remTagPrefix$ts:$targetIdsCsv$_remTagSuffix';
+  }
+
+  Future<void> _sendReminderToParent(
+    Map<String, dynamic> entry,
+    Map<String, dynamic> parent, {
+    bool openWhatsApp = false,
+    bool showFeedback = true,
+  }) async {
+    bool dbSaved = false;
+    final parentId = parent['id']?.toString() ?? 'ALL';
+
+    // 1. Intentamos en agenda_reminders si tiene permisos
     try {
       await _supabase.from('agenda_reminders').insert({
         'entry_id': entry['id'],
         'parent_id': parent['id'],
       });
-      // Re-destaca el comunicado en el carrusel si estaba oculto
+      dbSaved = true;
+    } catch (_) {}
+
+    // 2. Actualizamos el propio comunicado en agenda_entries (dispara Realtime UPDATE al 100% sin violar CHECK de type)
+    try {
+      final newContent = _appendReminderPing(
+        entry['content']?.toString() ?? '',
+        parentId,
+      );
       await _supabase
           .from('agenda_entries')
-          .update({'show_in_carousel': true})
+          .update({
+            'show_in_carousel': true,
+            'content': newContent,
+          })
           .eq('id', entry['id']);
-
-      if (openWhatsApp && (parent['phone']?.toString().isNotEmpty ?? false)) {
-        final cleanPhone = parent['phone'].toString().replaceAll(RegExp(r'[^0-9]'), '');
-        final fullPhone = cleanPhone.startsWith('51') ? cleanPhone : '51$cleanPhone';
-        final msg = Uri.encodeComponent(
-          'Hola ${parent['full_name']}, le recordamos firmar el comunicado "${entry['title']}" en la app RECREA.',
-        );
-        final uri = Uri.parse('https://wa.me/$fullPhone?text=$msg');
-        if (await canLaunchUrl(uri)) {
-          await launchUrl(uri, mode: LaunchMode.externalApplication);
-        }
-      }
-
-      if (mounted) {
+      entry['content'] = newContent;
+      entry['show_in_carousel'] = true;
+      dbSaved = true;
+    } catch (e) {
+      if (!dbSaved && !openWhatsApp && showFeedback && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Recordatorio enviado a ${parent['full_name']}'),
-            backgroundColor: RecreaTheme.turquesa,
+            content: Text(ErrorTranslator.translate(e, fallback: 'No se pudo enviar el recordatorio. Inténtalo nuevamente.')),
+            backgroundColor: RecreaTheme.rosa,
+            duration: const Duration(seconds: 3),
           ),
         );
+        return;
       }
+    }
+
+    if (openWhatsApp && (parent['phone']?.toString().isNotEmpty ?? false)) {
+      final cleanPhone =
+          parent['phone'].toString().replaceAll(RegExp(r'[^0-9]'), '');
+      final fullPhone =
+          cleanPhone.startsWith('51') ? cleanPhone : '51$cleanPhone';
+      final msg = Uri.encodeComponent(
+        'Hola ${parent['full_name']}, le recordamos firmar el comunicado "${entry['title']}" en la app RECREA.',
+      );
+      final uri = Uri.parse('https://wa.me/$fullPhone?text=$msg');
+      if (await canLaunchUrl(uri)) {
+        await launchUrl(uri, mode: LaunchMode.externalApplication);
+      }
+    }
+
+    if (showFeedback && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            openWhatsApp
+                ? 'Recordatorio enviado y WhatsApp abierto para ${parent['full_name']}'
+                : '¡Notificación de recordatorio enviada a ${parent['full_name']}!',
+          ),
+          backgroundColor: RecreaTheme.verde,
+          duration: const Duration(seconds: 3),
+        ),
+      );
+    }
+  }
+
+  Future<void> _notifyAllPendingParents(
+    Map<String, dynamic> entry,
+    List<Map<String, dynamic>> pendingParents,
+  ) async {
+    if (pendingParents.isEmpty) return;
+    bool sentOk = false;
+
+    try {
+      final rows = pendingParents
+          .map((p) => {
+                'entry_id': entry['id'],
+                'parent_id': p['id'],
+              })
+          .toList();
+      await _supabase.from('agenda_reminders').insert(rows);
+      sentOk = true;
+    } catch (_) {}
+
+    try {
+      final parentIdsCsv =
+          pendingParents.map((p) => p['id'].toString()).join(',');
+      final newContent = _appendReminderPing(
+        entry['content']?.toString() ?? '',
+        parentIdsCsv.isEmpty ? 'ALL' : parentIdsCsv,
+      );
+      await _supabase
+          .from('agenda_entries')
+          .update({
+            'show_in_carousel': true,
+            'content': newContent,
+          })
+          .eq('id', entry['id']);
+      entry['content'] = newContent;
+      entry['show_in_carousel'] = true;
+      sentOk = true;
     } catch (e) {
-      if (mounted) {
+      if (!sentOk && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error al notificar: $e'), backgroundColor: RecreaTheme.rosa),
+          SnackBar(
+            content: Text(ErrorTranslator.translate(e, fallback: 'No se pudo enviar la notificación. Inténtalo nuevamente.')),
+            backgroundColor: RecreaTheme.rosa,
+            duration: const Duration(seconds: 3),
+          ),
         );
+        return;
       }
+    }
+
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '¡Recordatorio enviado en tiempo real a ${pendingParents.length} padres pendientes!',
+          ),
+          backgroundColor: RecreaTheme.verde,
+          duration: const Duration(seconds: 3),
+        ),
+      );
     }
   }
 
@@ -80,8 +292,10 @@ class _AgendaScreenState extends State<AgendaScreen> {
     final String entryId = entry['id'].toString();
     final Set<String> signedIds = _signaturesByEntry[entryId] ?? {};
 
-    final signedParents = _allParents.where((p) => signedIds.contains(p['id'])).toList();
-    final pendingParents = _allParents.where((p) => !signedIds.contains(p['id'])).toList();
+    final signedParents =
+        _allParents.where((p) => signedIds.contains(p['id'])).toList();
+    final pendingParents =
+        _allParents.where((p) => !signedIds.contains(p['id'])).toList();
 
     showModalBottomSheet(
       context: context,
@@ -102,7 +316,10 @@ class _AgendaScreenState extends State<AgendaScreen> {
               Container(
                 width: 40,
                 height: 4,
-                decoration: BoxDecoration(color: RecreaTheme.bordeClaro, borderRadius: BorderRadius.circular(4)),
+                decoration: BoxDecoration(
+                  color: RecreaTheme.bordeClaro,
+                  borderRadius: BorderRadius.circular(4),
+                ),
               ),
               Padding(
                 padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
@@ -111,7 +328,11 @@ class _AgendaScreenState extends State<AgendaScreen> {
                     Expanded(
                       child: Text(
                         entry['title']?.toString() ?? 'Comunicado',
-                        style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w900, color: RecreaTheme.oscuro),
+                        style: const TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w900,
+                          color: RecreaTheme.oscuro,
+                        ),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                       ),
@@ -121,14 +342,23 @@ class _AgendaScreenState extends State<AgendaScreen> {
                         style: TextButton.styleFrom(
                           backgroundColor: RecreaTheme.rosaSuave,
                           foregroundColor: RecreaTheme.rosa,
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
                         ),
-                        icon: const Icon(Icons.notifications_active_rounded, size: 16),
-                        label: const Text('Notificar a todos', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                        icon: const Icon(
+                          Icons.notifications_active_rounded,
+                          size: 16,
+                        ),
+                        label: const Text(
+                          'Notificar a todos',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
                         onPressed: () async {
-                          for (var p in pendingParents) {
-                            await _sendReminderToParent(entry, p);
-                          }
+                          await _notifyAllPendingParents(entry, pendingParents);
                           if (ctx.mounted) Navigator.pop(ctx);
                         },
                       ),
@@ -139,7 +369,10 @@ class _AgendaScreenState extends State<AgendaScreen> {
                 indicatorColor: RecreaTheme.turquesa,
                 labelColor: RecreaTheme.turquesa,
                 unselectedLabelColor: RecreaTheme.textoMudo,
-                labelStyle: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                labelStyle: const TextStyle(
+                  fontWeight: FontWeight.bold,
+                  fontSize: 13,
+                ),
                 tabs: [
                   Tab(text: 'Pendientes (${pendingParents.length})'),
                   Tab(text: 'Firmaron (${signedParents.length})'),
@@ -148,55 +381,144 @@ class _AgendaScreenState extends State<AgendaScreen> {
               Expanded(
                 child: TabBarView(
                   children: [
-                    // TAB 1: PENDIENTES DE FIRMA
                     pendingParents.isEmpty
-                        ? const Center(child: Text('Todos los padres han firmado.', style: TextStyle(color: RecreaTheme.textoMudo)))
+                        ? const Center(
+                            child: Text(
+                              'Todos los padres han firmado.',
+                              style: TextStyle(color: RecreaTheme.textoMudo),
+                            ),
+                          )
                         : ListView.builder(
                             controller: scrollCtrl,
                             padding: const EdgeInsets.all(16),
                             itemCount: pendingParents.length,
                             itemBuilder: (_, i) {
                               final p = pendingParents[i];
-                              final hasPhone = (p['phone']?.toString().isNotEmpty ?? false);
+                              final hasPhone =
+                                  (p['phone']?.toString().isNotEmpty ?? false);
                               return Container(
                                 margin: const EdgeInsets.only(bottom: 10),
-                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 10,
+                                ),
                                 decoration: BoxDecoration(
                                   color: RecreaTheme.fondoBase,
                                   borderRadius: BorderRadius.circular(16),
                                 ),
                                 child: Row(
                                   children: [
-                                    const Icon(Icons.pending_actions_rounded, color: RecreaTheme.amarillo, size: 20),
+                                    const Icon(
+                                      Icons.pending_actions_rounded,
+                                      color: RecreaTheme.amarillo,
+                                      size: 20,
+                                    ),
                                     const SizedBox(width: 10),
                                     Expanded(
                                       child: Column(
-                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
                                         children: [
-                                          Text(p['full_name'], style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5, color: RecreaTheme.oscuro)),
-                                          if ((p['child_name'] as String).isNotEmpty)
-                                            Text('Alumno: ${p['child_name']}', style: const TextStyle(fontSize: 11.5, color: RecreaTheme.textoMudo)),
+                                          Text(
+                                            p['full_name'],
+                                            style: const TextStyle(
+                                              fontWeight: FontWeight.w800,
+                                              fontSize: 13.5,
+                                              color: RecreaTheme.oscuro,
+                                            ),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                          if ((p['child_name'] as String)
+                                              .isNotEmpty)
+                                            Text(
+                                              'Alumno: ${p['child_name']}',
+                                              style: const TextStyle(
+                                                fontSize: 11.5,
+                                                color: RecreaTheme.textoMudo,
+                                              ),
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                            ),
                                         ],
                                       ),
                                     ),
-                                    TextButton(
-                                      onPressed: () => _sendReminderToParent(entry, p, openWhatsApp: hasPhone),
-                                      style: TextButton.styleFrom(
-                                        backgroundColor: RecreaTheme.turquesaSuave,
-                                        foregroundColor: RecreaTheme.turquesa,
-                                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                                    const SizedBox(width: 6),
+                                    // Botón para notificar dentro de la app
+                                    TextButton.icon(
+                                      onPressed: () => _sendReminderToParent(
+                                        entry,
+                                        p,
+                                        openWhatsApp: false,
                                       ),
-                                      child: const Text('Notificar', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                                      style: TextButton.styleFrom(
+                                        backgroundColor:
+                                            RecreaTheme.rosaSuave,
+                                        foregroundColor: RecreaTheme.rosa,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 6,
+                                        ),
+                                        minimumSize: Size.zero,
+                                        tapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                        shape: RoundedRectangleBorder(
+                                          borderRadius:
+                                              BorderRadius.circular(10),
+                                        ),
+                                      ),
+                                      icon: const Icon(
+                                        Icons.notifications_active_rounded,
+                                        size: 14,
+                                      ),
+                                      label: const Text(
+                                        'App',
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
                                     ),
+                                    if (hasPhone) ...[
+                                      const SizedBox(width: 6),
+                                      IconButton(
+                                        tooltip: 'Recordar por WhatsApp',
+                                        style: IconButton.styleFrom(
+                                          backgroundColor:
+                                              RecreaTheme.turquesaSuave,
+                                          foregroundColor: RecreaTheme.turquesa,
+                                          padding: const EdgeInsets.all(7),
+                                          minimumSize: Size.zero,
+                                          tapTargetSize:
+                                              MaterialTapTargetSize.shrinkWrap,
+                                          shape: RoundedRectangleBorder(
+                                            borderRadius:
+                                                BorderRadius.circular(10),
+                                          ),
+                                        ),
+                                        onPressed: () => _sendReminderToParent(
+                                          entry,
+                                          p,
+                                          openWhatsApp: true,
+                                        ),
+                                        icon: const Icon(
+                                          Icons.chat_rounded,
+                                          size: 15,
+                                        ),
+                                      ),
+                                    ],
                                   ],
                                 ),
                               );
                             },
                           ),
-                    // TAB 2: YA FIRMARON
                     signedParents.isEmpty
-                        ? const Center(child: Text('Aún nadie ha firmado.', style: TextStyle(color: RecreaTheme.textoMudo)))
+                        ? const Center(
+                            child: Text(
+                              'Aún nadie ha firmado.',
+                              style: TextStyle(color: RecreaTheme.textoMudo),
+                            ),
+                          )
                         : ListView.builder(
                             controller: scrollCtrl,
                             padding: const EdgeInsets.all(16),
@@ -204,10 +526,22 @@ class _AgendaScreenState extends State<AgendaScreen> {
                             itemBuilder: (_, i) {
                               final p = signedParents[i];
                               return ListTile(
-                                leading: const Icon(Icons.check_circle_rounded, color: RecreaTheme.verde),
-                                title: Text(p['full_name'], style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5)),
+                                leading: const Icon(
+                                  Icons.check_circle_rounded,
+                                  color: RecreaTheme.verde,
+                                ),
+                                title: Text(
+                                  p['full_name'],
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w800,
+                                    fontSize: 13.5,
+                                  ),
+                                ),
                                 subtitle: (p['child_name'] as String).isNotEmpty
-                                    ? Text('Alumno: ${p['child_name']}', style: const TextStyle(fontSize: 11.5))
+                                    ? Text(
+                                        'Alumno: ${p['child_name']}',
+                                        style: const TextStyle(fontSize: 11.5),
+                                      )
                                     : null,
                               );
                             },
@@ -231,7 +565,7 @@ class _AgendaScreenState extends State<AgendaScreen> {
       final results = await Future.wait<dynamic>([
         _supabase
             .from('profiles')
-            .select('role')
+            .select('role, full_name')
             .eq('id', user.id)
             .maybeSingle(),
         _supabase
@@ -240,35 +574,38 @@ class _AgendaScreenState extends State<AgendaScreen> {
             .order('created_at', ascending: false),
         _supabase
             .from('students')
-            .select('id, first_names, last_names')
+            .select('id, first_names, last_names, classroom_id, classrooms(name)')
             .order('first_names'),
         _supabase
             .from('student_parents')
             .select('student_id')
-            .eq('parent_id', user.id)
-            .limit(1)
-            .maybeSingle(),
+            .eq('parent_id', user.id),
+        _supabase.from('classrooms').select('id, name').eq('teacher_id', user.id),
       ]);
 
       final profile = results[0] as Map<String, dynamic>?;
       final dbList = List<Map<String, dynamic>>.from(results[1] ?? []);
       final stList = List<Map<String, dynamic>>.from(results[2] ?? []);
-      final relRes = results[3] as Map<String, dynamic>?;
+      final relList = List<Map<String, dynamic>>.from(results[3] ?? []);
+      final teacherRooms = List<Map<String, dynamic>>.from(results[4] ?? []);
 
       _role = (profile?['role']?.toString() ?? 'padre').trim().toLowerCase();
 
-      String? myChildId;
-      if (_role == 'padre') {
-        myChildId = relRes?['student_id']?.toString();
-      } else {
+      final Set<String> myChildIds =
+          relList.map((r) => r['student_id'].toString()).toSet();
+
+      if (_role == 'maestra' && teacherRooms.isNotEmpty) {
+        final roomIds = teacherRooms.map((r) => r['id']).toSet();
+        final filteredSt =
+            stList.where((s) => roomIds.contains(s['classroom_id'])).toList();
+        _students = filteredSt.isNotEmpty ? filteredSt : stList;
+      } else if (_role != 'padre') {
         _students = stList;
       }
 
-      // 1. AQUÍ VAN LOS TRY (justo después de obtener _role)
       try {
-        final sigRes = await _supabase
-            .from('agenda_signatures')
-            .select('entry_id, parent_id');
+        final sigRes =
+            await _supabase.from('agenda_signatures').select('entry_id, parent_id');
         final Map<String, Set<String>> sigMap = {};
         for (var row in sigRes) {
           final eId = row['entry_id'].toString();
@@ -287,15 +624,15 @@ class _AgendaScreenState extends State<AgendaScreen> {
           for (var row in pRes) {
             final p = row['profiles'];
             final st = row['students'];
-            if (p != null) {
-              final pid = p['id'].toString();
+            final pid = (p?['id'] ?? row['parent_id'])?.toString();
+            if (pid != null && pid.isNotEmpty) {
               final childName = st != null
-                  ? '${st['first_names']} ${st['last_names']}'
+                  ? '${st['first_names'] ?? ''} ${st['last_names'] ?? ''}'.trim()
                   : '';
               uniqueParents[pid] = {
                 'id': pid,
-                'full_name': p['full_name']?.toString() ?? 'Apoderado',
-                'phone': p['phone']?.toString() ?? '',
+                'full_name': p?['full_name']?.toString() ?? 'Apoderado',
+                'phone': p?['phone']?.toString() ?? '',
                 'child_name': childName,
               };
             }
@@ -307,14 +644,34 @@ class _AgendaScreenState extends State<AgendaScreen> {
       if (mounted) {
         setState(() {
           if (dbList.isNotEmpty) {
+            final now = DateTime.now();
             final filteredList = dbList.where((e) {
               final type = e['type']?.toString();
-              final entryStudentId = e['student_id']?.toString();
+              final entryStudentId = e['student_id']?.toString() ?? '';
 
-              if (type == 'retraso') return false;
+              if (type == 'retraso' || type == 'recordatorio') return false;
+
+              // Regla de auto-ocultar a las 24 horas para "Anotación del Niño" que ya fue firmada
+              if (type == 'anotacion' && e['is_signed'] == true) {
+                final refDateStr =
+                    e['signed_at']?.toString() ?? e['created_at']?.toString();
+                if (refDateStr != null && refDateStr.isNotEmpty) {
+                  try {
+                    final refDate = DateTime.parse(refDateStr).toLocal();
+                    if (now.difference(refDate) >= const Duration(hours: 24)) {
+                      return false;
+                    }
+                  } catch (_) {}
+                } else {
+                  return false;
+                }
+              }
 
               if (_role == 'padre') {
-                if (type == 'anotacion' && entryStudentId != myChildId) {
+                if (type == 'anotacion' &&
+                    entryStudentId.isNotEmpty &&
+                    myChildIds.isNotEmpty &&
+                    !myChildIds.contains(entryStudentId)) {
                   return false;
                 }
               }
@@ -322,7 +679,6 @@ class _AgendaScreenState extends State<AgendaScreen> {
               return true;
             }).toList();
 
-            // 2. AQUÍ ES DONDE SE MAPEA _items
             _items = filteredList.map((e) {
               final item = Map<String, dynamic>.from(e);
               final id = item['id'].toString();
@@ -341,6 +697,11 @@ class _AgendaScreenState extends State<AgendaScreen> {
             _items = [];
           }
         });
+        if (_highlightedEntryId != null && _highlightedEntryId!.isNotEmpty) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            _scrollToFocusedEntry(_highlightedEntryId!);
+          });
+        }
       }
     } catch (_) {
       if (mounted) setState(() => _items = []);
@@ -356,19 +717,6 @@ class _AgendaScreenState extends State<AgendaScreen> {
     final String itemId = item['id'].toString();
     final String nowIso = DateTime.now().toIso8601String();
     final user = _supabase.auth.currentUser;
-      if (item['type'] == 'comunicado' && user != null) {
-        await _supabase.from('agenda_signatures').upsert({
-          'entry_id': itemId,
-          'parent_id': user.id,
-          'signed_at': nowIso,
-        });
-        _signaturesByEntry.putIfAbsent(itemId, () => {}).add(user.id);
-      } else {
-        await _supabase
-            .from('agenda_entries')
-            .update({'is_signed': true, 'signed_at': nowIso})
-            .eq('id', itemId);
-      }
 
     setState(() {
       _items[index]['is_signed'] = true;
@@ -377,21 +725,41 @@ class _AgendaScreenState extends State<AgendaScreen> {
     });
 
     try {
-      // SE ELIMINÓ EL IF DEL "DEMO"
-      await _supabase
-          .from('agenda_entries')
-          .update({'is_signed': true, 'signed_at': nowIso})
-          .eq('id', itemId);
-    } catch (_) {}
+      if (item['type'] == 'comunicado' && user != null) {
+        await _supabase.from('agenda_signatures').upsert(
+          {
+            'entry_id': item['id'],
+            'parent_id': user.id,
+            'signed_at': nowIso,
+          },
+          onConflict: 'entry_id,parent_id',
+        );
+        _signaturesByEntry.putIfAbsent(itemId, () => {}).add(user.id);
+      } else {
+        await _supabase
+            .from('agenda_entries')
+            .update({'is_signed': true, 'signed_at': nowIso})
+            .eq('id', item['id']);
+      }
 
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Firma registrada y guardada correctamente.'),
-          backgroundColor: RecreaTheme.verde,
-          duration: Duration(seconds: 2),
-        ),
-      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Firma registrada y guardada correctamente.'),
+            backgroundColor: RecreaTheme.verde,
+            duration: Duration(seconds: 2),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(ErrorTranslator.translate(e, fallback: 'No se pudo registrar tu firma. Inténtalo nuevamente.')),
+            backgroundColor: RecreaTheme.rosa,
+          ),
+        );
+      }
     }
   }
 
@@ -425,14 +793,176 @@ class _AgendaScreenState extends State<AgendaScreen> {
         );
       }
     } catch (e) {
-      // Si falla en BD, revertimos el cambio visual
       if (mounted) {
         setState(() {
           _items[index]['show_in_carousel'] = currentVal;
         });
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Error al actualizar: $e'),
+            content: Text(ErrorTranslator.translate(e, fallback: 'No se pudo actualizar el comunicado.')),
+            backgroundColor: RecreaTheme.rosa,
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _showEditEntryDialog(Map<String, dynamic> item, int index) async {
+    final titleCtrl = TextEditingController(text: item['title']?.toString() ?? '');
+    final contentCtrl = TextEditingController(text: _cleanContentText(item));
+    final String? existingImg = _extractImageUrl(item);
+    bool isSaving = false;
+
+    await showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: RecreaTheme.blanco,
+          insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+          title: const Text(
+            'Editar Comunicado / Anotación',
+            style: TextStyle(fontWeight: FontWeight.bold, color: RecreaTheme.oscuro, fontSize: 18),
+          ),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextField(
+                    controller: titleCtrl,
+                    decoration: const InputDecoration(labelText: 'Título / Asunto'),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: contentCtrl,
+                    maxLines: 4,
+                    decoration: const InputDecoration(labelText: 'Detalle del mensaje'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: isSaving ? null : () => Navigator.pop(ctx),
+              child: const Text('Cancelar', style: TextStyle(color: RecreaTheme.textoMudo)),
+            ),
+            ElevatedButton(
+              onPressed: isSaving
+                  ? null
+                  : () async {
+                      if (titleCtrl.text.trim().isEmpty || contentCtrl.text.trim().isEmpty) {
+                        return;
+                      }
+                      setDialogState(() => isSaving = true);
+                      try {
+                        String finalContent = contentCtrl.text.trim();
+                        if (existingImg != null && existingImg.isNotEmpty) {
+                          finalContent = '$finalContent\n$_imgTagPrefix$existingImg$_imgTagSuffix';
+                        }
+                        await _supabase
+                            .from('agenda_entries')
+                            .update({
+                              'title': titleCtrl.text.trim(),
+                              'content': finalContent,
+                            })
+                            .eq('id', item['id']);
+
+                        if (mounted) {
+                          setState(() {
+                            _items[index]['title'] = titleCtrl.text.trim();
+                            _items[index]['content'] = finalContent;
+                          });
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text('Registro actualizado correctamente.'),
+                              backgroundColor: RecreaTheme.verde,
+                            ),
+                          );
+                        }
+                        if (ctx.mounted) Navigator.pop(ctx);
+                      } catch (e) {
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(ErrorTranslator.translate(e, fallback: 'No se pudo actualizar el registro.')),
+                              backgroundColor: RecreaTheme.rosa,
+                            ),
+                          );
+                        }
+                      } finally {
+                        if (ctx.mounted) setDialogState(() => isSaving = false);
+                      }
+                    },
+              child: Text(isSaving ? 'Guardando...' : 'Guardar Cambios'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _confirmDeleteEntry(Map<String, dynamic> item, int index) async {
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: RecreaTheme.blanco,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+        title: const Text(
+          'Eliminar registro',
+          style: TextStyle(fontWeight: FontWeight.w900, color: RecreaTheme.oscuro),
+        ),
+        content: Text(
+          '¿Estás seguro(a) de eliminar "${item['title'] ?? 'este comunicado'}"? Esta acción no se puede deshacer.',
+          style: const TextStyle(color: RecreaTheme.oscuro, fontSize: 14),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancelar', style: TextStyle(color: RecreaTheme.textoMudo)),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: RecreaTheme.rosa),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Sí, eliminar'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true) return;
+
+    try {
+      final entryId = item['id'];
+      // Eliminamos firmas y recordatorios asociados primero por seguridad
+      try {
+        await _supabase.from('agenda_signatures').delete().eq('entry_id', entryId);
+      } catch (_) {}
+      try {
+        await _supabase.from('agenda_reminders').delete().eq('entry_id', entryId);
+      } catch (_) {}
+
+      await _supabase.from('agenda_entries').delete().eq('id', entryId);
+
+      if (mounted) {
+        setState(() {
+          _items.removeAt(index);
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Registro eliminado de la agenda.'),
+            backgroundColor: RecreaTheme.oscuro,
+            duration: Duration(seconds: 2),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(ErrorTranslator.translate(e, fallback: 'No se pudo eliminar el registro.')),
             backgroundColor: RecreaTheme.rosa,
           ),
         );
@@ -443,17 +973,19 @@ class _AgendaScreenState extends State<AgendaScreen> {
   Future<void> _showCreateEntryDialog() async {
     final titleCtrl = TextEditingController();
     final contentCtrl = TextEditingController();
-    String selectedType = 'anotacion';
-    bool showInCarousel = true; // <-- NUEVA VARIABLE
-    String? selectedStudentId = _students.isNotEmpty
-        ? _students.first['id'].toString()
-        : null;
+    String selectedType = _role == 'admin' ? 'comunicado' : 'anotacion';
+    bool showInCarousel = true;
+    String? selectedStudentId =
+        _students.isNotEmpty ? _students.first['id'].toString() : null;
+    String? attachedPhotoUrl;
+    bool isUploadingPhoto = false;
 
     await showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
           backgroundColor: RecreaTheme.blanco,
+          insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(24),
           ),
@@ -462,27 +994,35 @@ class _AgendaScreenState extends State<AgendaScreen> {
             style: TextStyle(
               fontWeight: FontWeight.bold,
               color: RecreaTheme.oscuro,
+              fontSize: 18,
             ),
           ),
-          content: SizedBox(
-            width: 420,
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
             child: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   DropdownButtonFormField<String>(
                     value: selectedType,
+                    isExpanded: true,
                     decoration: const InputDecoration(
                       labelText: 'Tipo de registro',
                     ),
                     items: const [
                       DropdownMenuItem(
                         value: 'anotacion',
-                        child: Text('Anotación del Niño (Conducta / Logro)'),
+                        child: Text(
+                          'Anotación del Niño (Conducta / Logro)',
+                          overflow: TextOverflow.ellipsis,
+                        ),
                       ),
                       DropdownMenuItem(
                         value: 'comunicado',
-                        child: Text('Comunicado General / Aula'),
+                        child: Text(
+                          'Comunicado General / Aula',
+                          overflow: TextOverflow.ellipsis,
+                        ),
                       ),
                     ],
                     onChanged: (v) =>
@@ -492,11 +1032,18 @@ class _AgendaScreenState extends State<AgendaScreen> {
                     const SizedBox(height: 12),
                     DropdownButtonFormField<String>(
                       value: selectedStudentId,
+                      isExpanded: true,
                       decoration: const InputDecoration(labelText: 'Alumno(a)'),
                       items: _students.map((s) {
+                        final roomLabel = s['classrooms']?['name'] != null
+                            ? ' (${s['classrooms']['name']})'
+                            : '';
                         return DropdownMenuItem<String>(
                           value: s['id'].toString(),
-                          child: Text('${s['first_names']} ${s['last_names']}'),
+                          child: Text(
+                            '${s['first_names']} ${s['last_names']}$roomLabel',
+                            overflow: TextOverflow.ellipsis,
+                          ),
                         );
                       }).toList(),
                       onChanged: (v) =>
@@ -516,6 +1063,69 @@ class _AgendaScreenState extends State<AgendaScreen> {
                     maxLines: 3,
                     decoration: const InputDecoration(
                       labelText: 'Detalle del mensaje',
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                          vertical: 14,
+                          horizontal: 14,
+                        ),
+                        side: BorderSide(
+                          color: attachedPhotoUrl != null
+                              ? RecreaTheme.verde
+                              : RecreaTheme.turquesa,
+                          width: 1.4,
+                        ),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                      ),
+                      onPressed: isUploadingPhoto
+                          ? null
+                          : () async {
+                              setDialogState(() => isUploadingPhoto = true);
+                              final url =
+                                  await CloudinaryService.pickAndUploadImage();
+                              setDialogState(() {
+                                if (url != null) attachedPhotoUrl = url;
+                                isUploadingPhoto = false;
+                              });
+                            },
+                      icon: isUploadingPhoto
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: RecreaTheme.turquesa,
+                              ),
+                            )
+                          : Icon(
+                              attachedPhotoUrl != null
+                                  ? Icons.check_circle_rounded
+                                  : Icons.add_photo_alternate_rounded,
+                              color: attachedPhotoUrl != null
+                                  ? RecreaTheme.verde
+                                  : RecreaTheme.turquesa,
+                            ),
+                      label: Text(
+                        isUploadingPhoto
+                            ? 'Subiendo foto...'
+                            : (attachedPhotoUrl != null
+                                ? 'Foto adjuntada (Cambiar)'
+                                : 'Adjuntar Foto / Afiche (Opcional)'),
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 12.5,
+                          color: attachedPhotoUrl != null
+                              ? Colors.green[800]
+                              : RecreaTheme.turquesa,
+                        ),
+                      ),
                     ),
                   ),
                   if (_role == 'admin' && selectedType == 'comunicado') ...[
@@ -556,52 +1166,60 @@ class _AgendaScreenState extends State<AgendaScreen> {
               ),
             ),
             ElevatedButton(
-              onPressed: () async {
-                if (titleCtrl.text.trim().isEmpty ||
-                    contentCtrl.text.trim().isEmpty)
-                  return;
+              onPressed: isUploadingPhoto
+                  ? null
+                  : () async {
+                      if (titleCtrl.text.trim().isEmpty ||
+                          contentCtrl.text.trim().isEmpty) {
+                        return;
+                      }
 
-                final String authorName = _role == 'admin'
-                    ? 'Dirección RECREA'
-                    : 'Docente de Aula';
+                      final String authorName = _role == 'admin'
+                          ? 'Dirección RECREA'
+                          : 'Docente de Aula';
 
-                try {
-                  // Inserta en la BD y espera la respuesta con el ID real
-                  final inserted = await _supabase
-                      .from('agenda_entries')
-                      .insert({
-                        'student_id': selectedType == 'anotacion' ? selectedStudentId : null,
-                        'type': selectedType,
-                        'title': titleCtrl.text.trim(),
-                        'content': contentCtrl.text.trim(),
-                        'author': authorName,
-                        'is_signed': false,
-                        // Solo el Admin publica directo al carrusel (si una maestra crea uno, Admin puede activarlo luego)
-                        'show_in_carousel': selectedType == 'comunicado' && _role == 'admin'
-                            ? showInCarousel
-                            : false,
-                      })
-                      .select()
-                      .maybeSingle();
+                      final String finalContent = attachedPhotoUrl != null
+                          ? '${contentCtrl.text.trim()}\n$_imgTagPrefix$attachedPhotoUrl$_imgTagSuffix'
+                          : contentCtrl.text.trim();
 
-                  if (inserted != null && mounted) {
-                    setState(() {
-                      _items.insert(0, Map<String, dynamic>.from(inserted));
-                    });
-                  }
-                } catch (e) {
-                  if (mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text('Error: $e'),
-                        backgroundColor: RecreaTheme.rosa,
-                      ),
-                    );
-                  }
-                }
+                      try {
+                        final inserted = await _supabase
+                            .from('agenda_entries')
+                            .insert({
+                              'student_id': selectedType == 'anotacion'
+                                  ? selectedStudentId
+                                  : null,
+                              'type': selectedType,
+                              'title': titleCtrl.text.trim(),
+                              'content': finalContent,
+                              'author': authorName,
+                              'is_signed': false,
+                              'show_in_carousel': selectedType == 'comunicado' &&
+                                      _role == 'admin'
+                                  ? showInCarousel
+                                  : false,
+                            })
+                            .select()
+                            .maybeSingle();
 
-                if (ctx.mounted) Navigator.pop(ctx);
-              },
+                        if (inserted != null && mounted) {
+                          setState(() {
+                            _items.insert(0, Map<String, dynamic>.from(inserted));
+                          });
+                        }
+                      } catch (e) {
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(ErrorTranslator.translate(e, fallback: 'No se pudo publicar en la agenda. Inténtalo nuevamente.')),
+                              backgroundColor: RecreaTheme.rosa,
+                            ),
+                          );
+                        }
+                      }
+
+                      if (ctx.mounted) Navigator.pop(ctx);
+                    },
               child: const Text('Enviar a Agenda'),
             ),
           ],
@@ -612,92 +1230,163 @@ class _AgendaScreenState extends State<AgendaScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final totalComunicados = _items
-        .where((e) => e['type'] == 'comunicado')
-        .length;
-    final totalAnotaciones = _items
-        .where((e) => e['type'] == 'anotacion')
-        .length;
-    final totalSigned = _items.where((e) => e['is_signed'] == true).length;
-    final pendingSignatures = _items.length - totalSigned;
+    final totalComunicados =
+        _items.where((e) => e['type'] == 'comunicado').length;
+    final totalAnotaciones =
+        _items.where((e) => e['type'] == 'anotacion').length;
+
+    // Para Admin/Maestra, un comunicado cuenta como firmado cuando al menos 1 o todos los padres firmaron
+    int totalSigned = 0;
+    for (final e in _items) {
+      if (e['type'] == 'comunicado' && _role != 'padre') {
+        final sigCount =
+            (_signaturesByEntry[e['id'].toString()] ?? {}).length;
+        if (_allParents.isNotEmpty && sigCount >= _allParents.length) {
+          totalSigned++;
+        } else if (_allParents.isEmpty && e['is_signed'] == true) {
+          totalSigned++;
+        }
+      } else {
+        if (e['is_signed'] == true) totalSigned++;
+      }
+    }
+    final pendingSignatures = (_items.length - totalSigned).clamp(0, 999);
 
     final filteredList = _filterType == 'todos'
         ? _items
         : _items.where((e) => e['type'] == _filterType).toList();
 
     return Scaffold(
-          backgroundColor: RecreaTheme.fondoBase,
-          floatingActionButton: _role != 'padre'
+      backgroundColor: RecreaTheme.fondoBase,
+      floatingActionButton: _role != 'padre'
           ? AutoCollapseFab(
               label: 'Nueva Nota',
               expandedIcon: Icons.edit_note_rounded,
               onPressed: _showCreateEntryDialog,
             )
           : null,
-          body: _isLoading
+      body: _isLoading
           ? const Center(
               child: CircularProgressIndicator(color: RecreaTheme.turquesa),
             )
-          : SingleChildScrollView(
-              padding: const EdgeInsets.all(20),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // 1. RESUMEN DE CONTEO Y FIRMAS
-                  _buildSummaryHeader(
-                    totalComunicados: totalComunicados,
-                    totalAnotaciones: totalAnotaciones,
-                    pendingSignatures: pendingSignatures,
-                  ),
-                  const SizedBox(height: 18),
+          : LayoutBuilder(
+              builder: (context, constraints) {
+                final isDesktop = constraints.maxWidth >= 900;
+                final useTwoCols = constraints.maxWidth >= 1000;
 
-                  // 2. SELECTOR SEGMENTADO EN UNA SOLA FILA (3 COLUMNAS SIMÉTRICAS)
-                  _buildSegmentedFilterBar(
-                    totalAll: _items.length,
-                    totalAnotaciones: totalAnotaciones,
-                    totalComunicados: totalComunicados,
-                  ),
-                  const SizedBox(height: 18),
-
-                  // 3. LISTA DE ANOTACIONES Y COMUNICADOS
-                  if (filteredList.isEmpty)
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(32),
-                      decoration: BoxDecoration(
-                        color: RecreaTheme.blanco,
-                        borderRadius: BorderRadius.circular(24),
-                      ),
-                      child: const Column(
-                        children: [
-                          Icon(
-                            Icons.mark_email_read_rounded,
-                            size: 56,
-                            color: RecreaTheme.bordeClaro,
+                return RefreshIndicator(
+                  color: RecreaTheme.turquesa,
+                  onRefresh: _loadAgendaData,
+                  child: SingleChildScrollView(
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    padding: EdgeInsets.all(isDesktop ? 32 : 20),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (isDesktop)
+                          Row(
+                            children: [
+                              Expanded(
+                                flex: 6,
+                                child: _buildSummaryHeader(
+                                  totalComunicados: totalComunicados,
+                                  totalAnotaciones: totalAnotaciones,
+                                  pendingSignatures: pendingSignatures,
+                                ),
+                              ),
+                              const SizedBox(width: 20),
+                              Expanded(
+                                flex: 4,
+                                child: _buildSegmentedFilterBar(
+                                  totalAll: _items.length,
+                                  totalAnotaciones: totalAnotaciones,
+                                  totalComunicados: totalComunicados,
+                                ),
+                              ),
+                            ],
+                          )
+                        else ...[
+                          _buildSummaryHeader(
+                            totalComunicados: totalComunicados,
+                            totalAnotaciones: totalAnotaciones,
+                            pendingSignatures: pendingSignatures,
                           ),
-                          SizedBox(height: 12),
-                          Text(
-                            'No hay registros en esta categoría.',
-                            style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                              color: RecreaTheme.textoMudo,
-                            ),
+                          const SizedBox(height: 18),
+                          _buildSegmentedFilterBar(
+                            totalAll: _items.length,
+                            totalAnotaciones: totalAnotaciones,
+                            totalComunicados: totalComunicados,
                           ),
                         ],
-                      ),
-                    )
-                  else
-                    ...filteredList.map((item) {
-                      final originalIndex = _items.indexOf(item);
-                      return _buildAgendaCard(item, originalIndex);
-                    }),
-                ],
-              ),
+                        const SizedBox(height: 20),
+                        if (filteredList.isEmpty)
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(32),
+                            decoration: BoxDecoration(
+                              color: RecreaTheme.blanco,
+                              borderRadius: BorderRadius.circular(24),
+                            ),
+                            child: const Column(
+                              children: [
+                                Icon(
+                                  Icons.mark_email_read_rounded,
+                                  size: 56,
+                                  color: RecreaTheme.bordeClaro,
+                                ),
+                                SizedBox(height: 12),
+                                Text(
+                                  'No hay registros en esta categoría.',
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    color: RecreaTheme.textoMudo,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          )
+                        else if (useTwoCols)
+                          _buildDesktopTwoColumnAgendaGrid(filteredList)
+                        else
+                          ...filteredList.map((item) {
+                            final originalIndex = _items.indexOf(item);
+                            return _buildAgendaCard(item, originalIndex);
+                          }),
+                        const SizedBox(height: 60),
+                      ],
+                    ),
+                  ),
+                );
+              },
             ),
     );
   }
 
-  // Barra de filtros segmentada en una sola línea (nunca hace salto de fila)
+  Widget _buildDesktopTwoColumnAgendaGrid(List<Map<String, dynamic>> list) {
+    final List<Widget> leftCol = [];
+    final List<Widget> rightCol = [];
+
+    for (int i = 0; i < list.length; i++) {
+      final item = list[i];
+      final originalIndex = _items.indexOf(item);
+      final card = _buildAgendaCard(item, originalIndex);
+      if (i.isEven) {
+        leftCol.add(card);
+      } else {
+        rightCol.add(card);
+      }
+    }
+
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(child: Column(children: leftCol)),
+        const SizedBox(width: 20),
+        Expanded(child: Column(children: rightCol)),
+      ],
+    );
+  }
+
   Widget _buildSegmentedFilterBar({
     required int totalAll,
     required int totalAnotaciones,
@@ -875,36 +1564,51 @@ class _AgendaScreenState extends State<AgendaScreen> {
   }
 
   Widget _buildAgendaCard(Map<String, dynamic> item, int index) {
+    final String itemId = item['id'].toString();
+    final GlobalKey cardKey = _entryCardKeys.putIfAbsent(itemId, () => GlobalKey());
+    final bool isHighlighted = _highlightedEntryId == itemId;
     final bool isAnotacion = item['type'] == 'anotacion';
     final bool isSigned = item['is_signed'] == true;
-    final Color accentColor = isAnotacion
-        ? RecreaTheme.turquesa
-        : RecreaTheme.rosa;
-    final Color softColor = isAnotacion
-        ? RecreaTheme.turquesaSuave
-        : RecreaTheme.rosaSuave;
+    final Color accentColor =
+        isAnotacion ? RecreaTheme.turquesa : RecreaTheme.rosa;
+    final Color softColor =
+        isAnotacion ? RecreaTheme.turquesaSuave : RecreaTheme.rosaSuave;
 
     final String dateFormatted = item['created_at'] != null
         ? DateFormat('dd/MM/yyyy • HH:mm')
-              .format(DateTime.parse(item['created_at'].toString()).toLocal())
+            .format(DateTime.parse(item['created_at'].toString()).toLocal())
         : '';
 
-    return Container(
+    final String? attachedImageUrl = _extractImageUrl(item);
+    final String cleanContent = _cleanContentText(item);
+
+    final int signedParentsCount =
+        (_signaturesByEntry[itemId] ?? {}).length;
+
+    return AnimatedContainer(
+      key: cardKey,
+      duration: const Duration(milliseconds: 350),
       margin: const EdgeInsets.only(bottom: 16),
       padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
-        color: RecreaTheme.blanco,
+        color: isHighlighted
+            ? accentColor.withValues(alpha: 0.08)
+            : RecreaTheme.blanco,
         borderRadius: BorderRadius.circular(28),
         border: Border.all(
-          color: isSigned
-              ? RecreaTheme.bordeClaro
-              : accentColor.withValues(alpha: 0.35),
-          width: 1.3,
+          color: isHighlighted
+              ? accentColor
+              : isSigned
+                  ? RecreaTheme.bordeClaro
+                  : accentColor.withValues(alpha: 0.35),
+          width: isHighlighted ? 2.5 : 1.3,
         ),
         boxShadow: [
           BoxShadow(
-            color: RecreaTheme.oscuro.withValues(alpha: 0.03),
-            blurRadius: 20,
+            color: isHighlighted
+                ? accentColor.withValues(alpha: 0.18)
+                : RecreaTheme.oscuro.withValues(alpha: 0.03),
+            blurRadius: isHighlighted ? 28 : 20,
             offset: const Offset(0, 6),
           ),
         ],
@@ -912,6 +1616,35 @@ class _AgendaScreenState extends State<AgendaScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          if (isHighlighted) ...[
+            Container(
+              margin: const EdgeInsets.only(bottom: 12),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              decoration: BoxDecoration(
+                color: accentColor,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.notifications_active_rounded, size: 13, color: RecreaTheme.blanco),
+                  SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      'Seleccionado desde tu notificación',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w900,
+                        color: RecreaTheme.blanco,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
@@ -946,13 +1679,45 @@ class _AgendaScreenState extends State<AgendaScreen> {
                   ],
                 ),
               ),
-              Text(
-                dateFormatted,
-                style: const TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w600,
-                  color: RecreaTheme.textoMudo,
-                ),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    dateFormatted,
+                    style: const TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: RecreaTheme.textoMudo,
+                    ),
+                  ),
+                  if (_role != 'padre') ...[
+                    const SizedBox(width: 6),
+                    InkWell(
+                      onTap: () => _showEditEntryDialog(item, index),
+                      borderRadius: BorderRadius.circular(8),
+                      child: const Padding(
+                        padding: EdgeInsets.all(4.0),
+                        child: Icon(
+                          Icons.edit_outlined,
+                          size: 16,
+                          color: RecreaTheme.turquesa,
+                        ),
+                      ),
+                    ),
+                    InkWell(
+                      onTap: () => _confirmDeleteEntry(item, index),
+                      borderRadius: BorderRadius.circular(8),
+                      child: const Padding(
+                        padding: EdgeInsets.all(4.0),
+                        child: Icon(
+                          Icons.delete_outline_rounded,
+                          size: 16,
+                          color: RecreaTheme.rosa,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
               ),
             ],
           ),
@@ -967,117 +1732,211 @@ class _AgendaScreenState extends State<AgendaScreen> {
           ),
           const SizedBox(height: 6),
           Text(
-            item['content']?.toString() ?? '',
+            cleanContent,
             style: const TextStyle(
               fontSize: 14,
               color: RecreaTheme.oscuro,
               height: 1.4,
             ),
           ),
+          if (attachedImageUrl != null && attachedImageUrl.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            InkWell(
+              onTap: () => MediaPreviewDialog.show(
+                context,
+                title: item['title']?.toString() ?? 'Imagen adjunta',
+                url: attachedImageUrl,
+              ),
+              borderRadius: BorderRadius.circular(18),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(18),
+                child: Stack(
+                  alignment: Alignment.bottomRight,
+                  children: [
+                    Image.network(
+                      attachedImageUrl,
+                      height: 185,
+                      width: double.infinity,
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                    ),
+                    Container(
+                      margin: const EdgeInsets.all(10),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: RecreaTheme.oscuro.withValues(alpha: 0.75),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.zoom_in_rounded,
+                            color: RecreaTheme.blanco,
+                            size: 15,
+                          ),
+                          SizedBox(width: 4),
+                          Text(
+                            'Ver imagen completa',
+                            style: TextStyle(
+                              color: RecreaTheme.blanco,
+                              fontSize: 11,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
           const SizedBox(height: 16),
           const Divider(color: RecreaTheme.bordeClaro, height: 1),
           const SizedBox(height: 12),
           Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Row(
-                children: [
-                  const Icon(
-                    Icons.person_outline_rounded,
-                    size: 16,
-                    color: RecreaTheme.textoMudo,
-                  ),
-                  const SizedBox(width: 6),
-                  Text(
-                    item['author']?.toString() ?? 'Docente',
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
+              Expanded(
+                child: Row(
+                  children: [
+                    const Icon(
+                      Icons.person_outline_rounded,
+                      size: 16,
                       color: RecreaTheme.textoMudo,
                     ),
-                  ),
-                ],
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(
+                        item['author']?.toString() ?? 'Docente',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: RecreaTheme.textoMudo,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
+                ),
               ),
+              const SizedBox(width: 12),
               if (_role != 'padre' && !isAnotacion)
                 InkWell(
                   onTap: () => _showSignaturesModal(item),
                   borderRadius: BorderRadius.circular(14),
                   child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 7,
+                    ),
                     decoration: BoxDecoration(
-                      color: RecreaTheme.turquesaSuave,
+                      color: signedParentsCount > 0 &&
+                              signedParentsCount >= _allParents.length &&
+                              _allParents.isNotEmpty
+                          ? RecreaTheme.verdeSuave
+                          : RecreaTheme.turquesaSuave,
                       borderRadius: BorderRadius.circular(14),
-                      border: Border.all(color: RecreaTheme.turquesa, width: 1.2),
+                      border: Border.all(
+                        color: signedParentsCount > 0 &&
+                                signedParentsCount >= _allParents.length &&
+                                _allParents.isNotEmpty
+                            ? RecreaTheme.verde
+                            : RecreaTheme.turquesa,
+                        width: 1.2,
+                      ),
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        const Icon(Icons.fact_check_rounded, size: 16, color: RecreaTheme.turquesa),
+                        Icon(
+                          Icons.fact_check_rounded,
+                          size: 15,
+                          color: signedParentsCount > 0 &&
+                                  signedParentsCount >= _allParents.length &&
+                                  _allParents.isNotEmpty
+                              ? Colors.green[800]
+                              : RecreaTheme.turquesa,
+                        ),
                         const SizedBox(width: 6),
                         Text(
-                          'Firmas (${(_signaturesByEntry[item['id'].toString()] ?? {}).length}/${_allParents.length})',
-                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: RecreaTheme.turquesa),
+                          'Firmas ($signedParentsCount/${_allParents.length})',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w800,
+                            color: signedParentsCount > 0 &&
+                                    signedParentsCount >= _allParents.length &&
+                                    _allParents.isNotEmpty
+                                ? Colors.green[800]
+                                : RecreaTheme.turquesa,
+                          ),
                         ),
                       ],
                     ),
                   ),
                 )
               else
-                // ... mantiene tu InkWell actual de "Firmado (Visto)" / "Firmar de enterado"
-              InkWell(
-                onTap: isSigned ? null : () => _signEntry(index),
-                borderRadius: BorderRadius.circular(14),
-                child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 250),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 8,
-                  ),
-                  decoration: BoxDecoration(
-                    color: isSigned
-                        ? RecreaTheme.verdeSuave
-                        : RecreaTheme.amarilloSuave,
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(
-                      color: isSigned
-                          ? RecreaTheme.verde
-                          : RecreaTheme.amarillo,
-                      width: 1.2,
+                InkWell(
+                  onTap: (_role == 'padre' && !isSigned)
+                      ? () => _signEntry(index)
+                      : null,
+                  borderRadius: BorderRadius.circular(14),
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 250),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 7,
                     ),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        isSigned
-                            ? Icons.check_circle_rounded
-                            : Icons.draw_rounded,
-                        size: 16,
-                        color: isSigned
-                            ? RecreaTheme.verde
-                            : Colors.orange[900],
+                    decoration: BoxDecoration(
+                      color: isSigned
+                          ? RecreaTheme.verdeSuave
+                          : RecreaTheme.amarilloSuave,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color:
+                            isSigned ? RecreaTheme.verde : RecreaTheme.amarillo,
+                        width: 1.2,
                       ),
-                      const SizedBox(width: 6),
-                      Text(
-                        isSigned ? 'Firmado (Visto)' : 'Firmar de enterado',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w800,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          isSigned
+                              ? Icons.check_circle_rounded
+                              : (_role == 'padre'
+                                  ? Icons.draw_rounded
+                                  : Icons.hourglass_bottom_rounded),
+                          size: 15,
                           color: isSigned
-                              ? Colors.green[800]
+                              ? RecreaTheme.verde
                               : Colors.orange[900],
                         ),
-                      ),
-                    ],
+                        const SizedBox(width: 6),
+                        Text(
+                          isSigned
+                              ? 'Firmado (Visto)'
+                              : (_role == 'padre'
+                                  ? 'Firmar de enterado'
+                                  : 'Pendiente'),
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w800,
+                            color: isSigned
+                                ? Colors.green[800]
+                                : Colors.orange[900],
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-              ),
             ],
-          ), // <--- Aquí cierra el Row del autor y la firma
-
-          // =========================================================
-          // PEGA EL BLOQUE EXACTAMENTE AQUÍ
-          // =========================================================
+          ),
           if (_role == 'admin' && !isAnotacion) ...[
             const SizedBox(height: 12),
             Row(
@@ -1091,12 +1950,19 @@ class _AgendaScreenState extends State<AgendaScreen> {
                       borderRadius: BorderRadius.circular(14),
                       child: AnimatedContainer(
                         duration: const Duration(milliseconds: 200),
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 7,
+                        ),
                         decoration: BoxDecoration(
-                          color: inCarousel ? RecreaTheme.turquesaSuave : RecreaTheme.fondoBase,
+                          color: inCarousel
+                              ? RecreaTheme.turquesaSuave
+                              : RecreaTheme.fondoBase,
                           borderRadius: BorderRadius.circular(14),
                           border: Border.all(
-                            color: inCarousel ? RecreaTheme.turquesa : RecreaTheme.bordeClaro,
+                            color: inCarousel
+                                ? RecreaTheme.turquesa
+                                : RecreaTheme.bordeClaro,
                             width: 1.2,
                           ),
                         ),
@@ -1104,17 +1970,25 @@ class _AgendaScreenState extends State<AgendaScreen> {
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             Icon(
-                              inCarousel ? Icons.view_carousel_rounded : Icons.visibility_off_rounded,
+                              inCarousel
+                                  ? Icons.view_carousel_rounded
+                                  : Icons.visibility_off_rounded,
                               size: 15,
-                              color: inCarousel ? RecreaTheme.turquesa : RecreaTheme.textoMudo,
+                              color: inCarousel
+                                  ? RecreaTheme.turquesa
+                                  : RecreaTheme.textoMudo,
                             ),
                             const SizedBox(width: 6),
                             Text(
-                              inCarousel ? 'Visible en carrusel (Quitar)' : 'Oculto en carrusel (Mostrar)',
+                              inCarousel
+                                  ? 'Visible en carrusel (Quitar)'
+                                  : 'Oculto en carrusel (Mostrar)',
                               style: TextStyle(
                                 fontSize: 11,
                                 fontWeight: FontWeight.w800,
-                                color: inCarousel ? RecreaTheme.turquesa : RecreaTheme.textoMudo,
+                                color: inCarousel
+                                    ? RecreaTheme.turquesa
+                                    : RecreaTheme.textoMudo,
                               ),
                             ),
                           ],
@@ -1126,7 +2000,6 @@ class _AgendaScreenState extends State<AgendaScreen> {
               ],
             ),
           ],
-          // =========================================================
         ],
       ),
     );

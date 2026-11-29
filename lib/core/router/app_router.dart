@@ -1,4 +1,3 @@
-import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:recrea_app/features/attendance/attendance_screen.dart';
@@ -37,7 +36,16 @@ final routerProvider = Provider((ref) {
         },
         branches: [
           StatefulShellBranch(routes: [GoRoute(path: '/home', builder: (context, state) => const HomeScreen())]),
-          StatefulShellBranch(routes: [GoRoute(path: '/agenda', builder: (context, state) => const AgendaScreen())]),
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/agenda',
+                builder: (context, state) => AgendaScreen(
+                  focusEntryId: state.uri.queryParameters['entryId'],
+                ),
+              ),
+            ],
+          ),
           StatefulShellBranch(routes: [GoRoute(path: '/calendar', builder: (context, state) => const CalendarScreen())]),
           StatefulShellBranch(routes: [GoRoute(path: '/profile', builder: (context, state) => const ProfileScreen())]),
           StatefulShellBranch(routes: [GoRoute(path: '/payments', builder: (context, state) => const PaymentsAdminView())]),

@@ -1,11 +1,11 @@
 {
-    "name": "recrea_app",
-    "short_name": "recrea_app",
+    "name": "RECREA",
+    "short_name": "RECREA",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
+    "background_color": "#F8FAFC",
+    "theme_color": "#29B6F6",
+    "description": "ERP e Intranet Escolar - Centro Infantil Recrea",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [
