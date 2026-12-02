@@ -9,6 +9,7 @@ import '../../core/utils/error_translator.dart';
 import '../../core/utils/carnet_pdf_service.dart';
 import '../../core/widgets/auto_collapse_fab.dart';
 import '../../core/widgets/media_preview_dialog.dart';
+import '../../core/widgets/searchable_picker_field.dart';
 
 class EnrollmentScreen extends StatefulWidget {
   const EnrollmentScreen({super.key});
@@ -965,38 +966,28 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
                     ),
                     const SizedBox(height: 12),
                     if (parentMode == 'existing')
-                      DropdownButtonFormField<String?>(
-                        value: selectedParentId,
-                        isExpanded: true,
-                        decoration: const InputDecoration(
-                          labelText: 'Seleccionar Padre / Apoderado',
-                          prefixIcon: Icon(
-                            Icons.person_search_rounded,
-                            color: RecreaTheme.turquesa,
-                          ),
-                        ),
-                        items: [
-                          const DropdownMenuItem<String?>(
-                            value: null,
-                            child: Text(
-                              'Vincular más adelante',
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          ..._parents.map((p) {
-                            final pName =
-                                p['full_name']?.toString() ?? 'Apoderado';
-                            final pDni = p['dni']?.toString() ?? '';
-                            return DropdownMenuItem<String?>(
-                              value: p['id']?.toString(),
-                              child: Text(
-                                pDni.isNotEmpty ? '$pName • DNI $pDni' : pName,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            );
-                          }),
-                        ],
-                        onChanged: (val) =>
+                      SearchablePickerField(
+                        label: 'Buscar Padre / Apoderado (Opcional)',
+                        hintText: 'Escribe nombre, apellido o DNI...',
+                        icon: Icons.person_search_rounded,
+                        items: _parents.map((p) {
+                          final pName =
+                              p['full_name']?.toString() ?? 'Apoderado';
+                          final pDni = p['dni']?.toString() ?? '';
+                          final pPhone = p['phone']?.toString() ?? '';
+                          final sub = [
+                            if (pDni.isNotEmpty) 'DNI: $pDni',
+                            if (pPhone.isNotEmpty) 'Cel: $pPhone',
+                          ].join(' • ');
+                          return SearchablePickerItem(
+                            id: p['id'].toString(),
+                            title: pName,
+                            subtitle: sub.isEmpty ? null : sub,
+                            searchText: '$pName $pDni $pPhone',
+                          );
+                        }).toList(),
+                        selectedId: selectedParentId,
+                        onSelected: (val) =>
                             setDialogState(() => selectedParentId = val),
                       )
                     else
@@ -1818,38 +1809,27 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
                     },
                   ),
                   const SizedBox(height: 12),
-                  DropdownButtonFormField<String?>(
-                    value: selectedParentId,
-                    isExpanded: true,
-                    decoration: const InputDecoration(
-                      labelText: 'Apoderado Vinculado (Cuenta Padre)',
-                      prefixIcon: Icon(
-                        Icons.family_restroom_rounded,
-                        color: RecreaTheme.turquesa,
-                      ),
-                    ),
-                    items: [
-                      const DropdownMenuItem<String?>(
-                        value: null,
-                        child: Text(
-                          'Sin apoderado vinculado',
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                      ..._parents.map((p) {
-                        final pName =
-                            p['full_name']?.toString() ?? 'Apoderado';
-                        final pDni = p['dni']?.toString() ?? '';
-                        return DropdownMenuItem<String?>(
-                          value: p['id']?.toString(),
-                          child: Text(
-                            pDni.isNotEmpty ? '$pName • DNI $pDni' : pName,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        );
-                      }),
-                    ],
-                    onChanged: (val) =>
+                  SearchablePickerField(
+                    label: 'Apoderado Vinculado (Cuenta Padre)',
+                    hintText: 'Buscar padre por nombre o DNI...',
+                    icon: Icons.family_restroom_rounded,
+                    items: _parents.map((p) {
+                      final pName = p['full_name']?.toString() ?? 'Apoderado';
+                      final pDni = p['dni']?.toString() ?? '';
+                      final pPhone = p['phone']?.toString() ?? '';
+                      final sub = [
+                        if (pDni.isNotEmpty) 'DNI: $pDni',
+                        if (pPhone.isNotEmpty) 'Cel: $pPhone',
+                      ].join(' • ');
+                      return SearchablePickerItem(
+                        id: p['id'].toString(),
+                        title: pName,
+                        subtitle: sub.isEmpty ? null : sub,
+                        searchText: '$pName $pDni $pPhone',
+                      );
+                    }).toList(),
+                    selectedId: selectedParentId,
+                    onSelected: (val) =>
                         setDialogState(() => selectedParentId = val),
                   ),
                   const SizedBox(height: 12),

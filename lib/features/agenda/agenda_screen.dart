@@ -4,6 +4,7 @@ import 'package:intl/intl.dart';
 import 'package:recrea_app/core/network/cloudinary_service.dart';
 import 'package:recrea_app/core/widgets/auto_collapse_fab.dart';
 import 'package:recrea_app/core/widgets/media_preview_dialog.dart';
+import 'package:recrea_app/core/widgets/searchable_picker_field.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -1030,23 +1031,22 @@ class _AgendaScreenState extends State<AgendaScreen> {
                   ),
                   if (selectedType == 'anotacion' && _students.isNotEmpty) ...[
                     const SizedBox(height: 12),
-                    DropdownButtonFormField<String>(
-                      value: selectedStudentId,
-                      isExpanded: true,
-                      decoration: const InputDecoration(labelText: 'Alumno(a)'),
+                    SearchablePickerField(
+                      label: 'Buscar Alumno(a) (Nombre o Aula)',
+                      hintText: 'Escribe nombre o apellido...',
                       items: _students.map((s) {
-                        final roomLabel = s['classrooms']?['name'] != null
-                            ? ' (${s['classrooms']['name']})'
-                            : '';
-                        return DropdownMenuItem<String>(
-                          value: s['id'].toString(),
-                          child: Text(
-                            '${s['first_names']} ${s['last_names']}$roomLabel',
-                            overflow: TextOverflow.ellipsis,
-                          ),
+                        final fullName =
+                            '${s['first_names'] ?? ''} ${s['last_names'] ?? ''}'.trim();
+                        final roomLabel = s['classrooms']?['name']?.toString() ?? '';
+                        return SearchablePickerItem(
+                          id: s['id'].toString(),
+                          title: fullName,
+                          subtitle: roomLabel.isNotEmpty ? 'Aula: $roomLabel' : null,
+                          searchText: '$fullName $roomLabel',
                         );
                       }).toList(),
-                      onChanged: (v) =>
+                      selectedId: selectedStudentId,
+                      onSelected: (v) =>
                           setDialogState(() => selectedStudentId = v),
                     ),
                   ],

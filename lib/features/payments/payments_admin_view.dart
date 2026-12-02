@@ -3,6 +3,7 @@ import 'package:recrea_app/core/network/cloudinary_service.dart';
 import 'package:recrea_app/core/utils/receipt_pdf_service.dart';
 import 'package:recrea_app/core/widgets/auto_collapse_fab.dart';
 import 'package:recrea_app/core/widgets/media_preview_dialog.dart';
+import 'package:recrea_app/core/widgets/searchable_picker_field.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:intl/intl.dart';
@@ -516,11 +517,26 @@ class _PaymentsAdminViewState extends State<PaymentsAdminView>
     String selectedConcept = 'Pensión Marzo';
     final amountCtrl = TextEditingController(text: '350.00');
     final opNumberCtrl = TextEditingController();
-    String selectedStudentId = _students.first['id'].toString();
+    String? selectedStudentId;
     String selectedStatus = 'PAGADO';
     String selectedMethod = 'Efectivo';
     String? uploadedVoucherUrl;
     bool isUploadingVoucher = false;
+
+    final studentItems = _students.map((s) {
+      final fullName = '${s['first_names'] ?? ''} ${s['last_names'] ?? ''}'.trim();
+      final dni = s['dni']?.toString() ?? '';
+      final room = s['classrooms']?['name']?.toString() ?? '';
+      final subtitleParts = <String>[];
+      if (dni.isNotEmpty) subtitleParts.add('DNI: $dni');
+      if (room.isNotEmpty) subtitleParts.add(room);
+      return SearchablePickerItem(
+        id: s['id'].toString(),
+        title: fullName,
+        subtitle: subtitleParts.join(' • '),
+        searchText: '$fullName $dni $room',
+      );
+    }).toList();
 
     await showDialog(
       context: context,
@@ -533,26 +549,18 @@ class _PaymentsAdminViewState extends State<PaymentsAdminView>
             style: TextStyle(fontWeight: FontWeight.bold, color: RecreaTheme.oscuro),
           ),
           content: SizedBox(
-            width: 420,
+            width: 440,
             child: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  DropdownButtonFormField<String>(
-                    value: selectedStudentId,
-                    isExpanded: true,
-                    decoration: const InputDecoration(labelText: 'Alumno'),
-                    items: _students.map((s) {
-                      return DropdownMenuItem<String>(
-                        value: s['id'].toString(),
-                        child: Text(
-                          '${s['first_names']} ${s['last_names']}',
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      );
-                    }).toList(),
-                    onChanged: (val) =>
-                        setDialogState(() => selectedStudentId = val ?? selectedStudentId),
+                  SearchablePickerField(
+                    label: 'Buscar Alumno (Nombre, Apellido, DNI o Aula)',
+                    hintText: 'Ej: Dylan, 76543210, 3 Años...',
+                    items: studentItems,
+                    selectedId: selectedStudentId,
+                    onSelected: (val) =>
+                        setDialogState(() => selectedStudentId = val),
                   ),
                   const SizedBox(height: 12),
                   DropdownButtonFormField<String>(
@@ -678,6 +686,15 @@ class _PaymentsAdminViewState extends State<PaymentsAdminView>
               onPressed: isUploadingVoucher
                   ? null
                   : () async {
+                      if (selectedStudentId == null || selectedStudentId!.isEmpty) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text('Busca y selecciona un alumno primero.'),
+                            backgroundColor: RecreaTheme.amarillo,
+                          ),
+                        );
+                        return;
+                      }
                       if (amountCtrl.text.trim().isEmpty) return;
                       try {
                         final opNumberText = opNumberCtrl.text.trim();
