@@ -69,7 +69,7 @@ class _ResponsiveLayoutShellState extends ConsumerState<ResponsiveLayoutShell> {
   Future<void> _signOut() async {
     setState(() => _isSigningOut = true);
     if (_scaffoldKey.currentState?.isDrawerOpen ?? false) {
-      Navigator.of(context).pop();
+      _scaffoldKey.currentState?.closeDrawer();
     }
     await Supabase.instance.client.auth.signOut();
     ref.invalidate(authStateProvider);
@@ -308,7 +308,7 @@ class _ResponsiveLayoutShellState extends ConsumerState<ResponsiveLayoutShell> {
                         children: [
                           _buildDrawerLogo(height: 38),
                           IconButton(
-                            onPressed: () => Navigator.pop(context),
+                            onPressed: () => _scaffoldKey.currentState?.closeDrawer(),
                             icon: const Icon(Icons.close_rounded, color: RecreaTheme.textoMudo),
                           ),
                         ],
@@ -316,7 +316,7 @@ class _ResponsiveLayoutShellState extends ConsumerState<ResponsiveLayoutShell> {
                       const SizedBox(height: 20),
                       InkWell(
                         onTap: () {
-                          Navigator.pop(context);
+                          _scaffoldKey.currentState?.closeDrawer();
                           context.go('/profile');
                         },
                         borderRadius: BorderRadius.circular(18),
@@ -384,7 +384,7 @@ class _ResponsiveLayoutShellState extends ConsumerState<ResponsiveLayoutShell> {
                                 trailing: const Icon(Icons.chevron_right_rounded, color: RecreaTheme.textoMudo),
                                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
                                 onTap: () {
-                                  Navigator.pop(context);
+                                  _scaffoldKey.currentState?.closeDrawer();
                                   context.go(item['route'].toString());
                                 },
                               );

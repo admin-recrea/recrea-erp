@@ -6,12 +6,14 @@ class MediaPreviewDialog extends StatelessWidget {
   final String title;
   final String url;
   final Widget? bottomAction;
+  final Widget Function(BuildContext dialogContext)? bottomActionBuilder;
 
   const MediaPreviewDialog({
     super.key,
     required this.title,
     required this.url,
     this.bottomAction,
+    this.bottomActionBuilder,
   });
 
   static Future<void> show(
@@ -19,6 +21,7 @@ class MediaPreviewDialog extends StatelessWidget {
     required String title,
     required String url,
     Widget? bottomAction,
+    Widget Function(BuildContext dialogContext)? bottomActionBuilder,
   }) async {
     final lower = url.toLowerCase();
     final isPdfOrDrive = lower.endsWith('.pdf') ||
@@ -32,10 +35,12 @@ class MediaPreviewDialog extends StatelessWidget {
 
     await showDialog(
       context: context,
-      builder: (_) => MediaPreviewDialog(
+      useRootNavigator: true,
+      builder: (dialogCtx) => MediaPreviewDialog(
         title: title,
         url: url,
         bottomAction: bottomAction,
+        bottomActionBuilder: bottomActionBuilder,
       ),
     );
   }
@@ -111,7 +116,7 @@ class MediaPreviewDialog extends StatelessWidget {
                   ),
                   IconButton(
                     tooltip: 'Cerrar',
-                    onPressed: () => Navigator.pop(context),
+                    onPressed: () => Navigator.of(context).pop(),
                     icon: const Icon(Icons.close_rounded, color: RecreaTheme.textoMudo),
                   ),
                 ],
@@ -171,11 +176,13 @@ class MediaPreviewDialog extends StatelessWidget {
                 ),
               ),
             ),
-            if (bottomAction != null) ...[
+            if (bottomActionBuilder != null || bottomAction != null) ...[
               const Divider(color: RecreaTheme.bordeClaro, height: 1),
               Padding(
                 padding: const EdgeInsets.all(16.0),
-                child: bottomAction!,
+                child: bottomActionBuilder != null
+                    ? bottomActionBuilder!(context)
+                    : bottomAction!,
               ),
             ],
           ],

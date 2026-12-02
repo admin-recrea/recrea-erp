@@ -27,6 +27,7 @@ class _PaymentsAdminViewState extends State<PaymentsAdminView>
   List _classrooms = [];
   Map<String, Map<String, dynamic>> _parentByStudentId = {};
   String _voucherStatusFilter = 'TODOS'; // 'TODOS', 'EN_REVISION', 'PENDIENTE', 'RECHAZADO'
+  RealtimeChannel? _paymentsChannel;
 
   static const List<String> _conceptsList = [
     'Pensión Enero',
@@ -50,10 +51,28 @@ class _PaymentsAdminViewState extends State<PaymentsAdminView>
     super.initState();
     _tabController = TabController(length: 2, vsync: this);
     _loadData();
+    _subscribeRealtimePayments();
+  }
+
+  void _subscribeRealtimePayments() {
+    _paymentsChannel = _supabase
+        .channel('admin_payments_live')
+        .onPostgresChanges(
+          event: PostgresChangeEvent.all,
+          schema: 'public',
+          table: 'payments',
+          callback: (_) {
+            if (mounted) _loadData();
+          },
+        )
+        .subscribe();
   }
 
   @override
   void dispose() {
+    if (_paymentsChannel != null) {
+      _supabase.removeChannel(_paymentsChannel!);
+    }
     _tabController.dispose();
     super.dispose();
   }
@@ -152,39 +171,40 @@ class _PaymentsAdminViewState extends State<PaymentsAdminView>
       context,
       title: '$stName • $concept (S/ ${payment['amount']})',
       url: url,
-      bottomAction: status != 'PAGADO'
-          ? Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                OutlinedButton.icon(
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: RecreaTheme.rosa,
-                    side: const BorderSide(color: RecreaTheme.rosa),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      bottomActionBuilder: status != 'PAGADO'
+          ? (dialogCtx) => Wrap(
+                alignment: WrapAlignment.end,
+                spacing: 12,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: RecreaTheme.rosa,
+                      side: const BorderSide(color: RecreaTheme.rosa),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                    ),
+                    onPressed: () {
+                      Navigator.of(dialogCtx).pop();
+                      _updateStatus(payment['id'], 'RECHAZADO');
+                    },
+                    icon: const Icon(Icons.cancel_rounded, size: 18),
+                    label: const Text('Observar / Rechazar', style: TextStyle(fontWeight: FontWeight.bold)),
                   ),
-                  onPressed: () {
-                    Navigator.pop(context);
-                    _updateStatus(payment['id'], 'RECHAZADO');
-                  },
-                  icon: const Icon(Icons.cancel_rounded, size: 18),
-                  label: const Text('Observar / Rechazar', style: TextStyle(fontWeight: FontWeight.bold)),
-                ),
-                const SizedBox(width: 12),
-                ElevatedButton.icon(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: RecreaTheme.verde,
-                    foregroundColor: RecreaTheme.blanco,
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                  ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: RecreaTheme.verde,
+                      foregroundColor: RecreaTheme.blanco,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                    ),
+                    onPressed: () {
+                      Navigator.of(dialogCtx).pop();
+                      _updateStatus(payment['id'], 'PAGADO');
+                    },
+                    icon: const Icon(Icons.check_circle_rounded, size: 18),
+                    label: const Text('Aprobar Pago', style: TextStyle(fontWeight: FontWeight.bold)),
                   ),
-                  onPressed: () {
-                    Navigator.pop(context);
-                    _updateStatus(payment['id'], 'PAGADO');
-                  },
-                  icon: const Icon(Icons.check_circle_rounded, size: 18),
-                  label: const Text('Aprobar Pago', style: TextStyle(fontWeight: FontWeight.bold)),
-                ),
-              ],
-            )
+                ],
+              )
           : null,
     );
   }
@@ -223,6 +243,84 @@ class _PaymentsAdminViewState extends State<PaymentsAdminView>
     if (await canLaunchUrl(uri)) {
       await launchUrl(uri, mode: LaunchMode.externalApplication);
     }
+  }
+
+  Future<void> _confirmDeletePayment(Map<String, dynamic> payment) async {
+    final st = payment['students'];
+    final stName = st != null
+        ? '${st['first_names'] ?? ''} ${st['last_names'] ?? ''}'.trim()
+        : 'este alumno';
+    final concept = payment['concept']?.toString() ?? 'Cobro';
+    bool isDeleting = false;
+
+    await showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: RecreaTheme.blanco,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+          title: const Text(
+            '¿Eliminar registro de pago?',
+            style: TextStyle(fontWeight: FontWeight.bold, color: RecreaTheme.rosa),
+          ),
+          content: Text(
+            'Se eliminará el cargo "$concept" (S/ ${payment['amount']}) de $stName.',
+            style: const TextStyle(color: RecreaTheme.oscuro, fontSize: 13.5),
+          ),
+          actions: [
+            TextButton(
+              onPressed: isDeleting ? null : () => Navigator.of(ctx).pop(),
+              child: const Text('Cancelar', style: TextStyle(color: RecreaTheme.textoMudo)),
+            ),
+            ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: RecreaTheme.rosa,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: isDeleting
+                  ? null
+                  : () async {
+                      setDialogState(() => isDeleting = true);
+                      try {
+                        await _supabase
+                            .from('payments')
+                            .delete()
+                            .eq('id', payment['id']);
+                        if (ctx.mounted) Navigator.of(ctx).pop();
+                        await _loadData();
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text('Registro de pago eliminado.'),
+                              backgroundColor: RecreaTheme.oscuro,
+                            ),
+                          );
+                        }
+                      } catch (e) {
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                ErrorTranslator.translate(
+                                  e,
+                                  fallback: 'No se pudo eliminar el registro.',
+                                ),
+                              ),
+                              backgroundColor: RecreaTheme.rosa,
+                            ),
+                          );
+                        }
+                      } finally {
+                        if (ctx.mounted) setDialogState(() => isDeleting = false);
+                      }
+                    },
+              icon: const Icon(Icons.delete_outline_rounded, size: 18),
+              label: Text(isDeleting ? 'Eliminando...' : 'Eliminar'),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Future<void> _showBulkChargeDialog() async {
@@ -321,7 +419,7 @@ class _PaymentsAdminViewState extends State<PaymentsAdminView>
           ),
           actions: [
             TextButton(
-              onPressed: isGenerating ? null : () => Navigator.pop(ctx),
+              onPressed: isGenerating ? null : () => Navigator.of(ctx).pop(),
               child: const Text('Cancelar', style: TextStyle(color: RecreaTheme.textoMudo)),
             ),
             ElevatedButton.icon(
@@ -362,7 +460,7 @@ class _PaymentsAdminViewState extends State<PaymentsAdminView>
                           await _supabase.from('payments').insert(rowsToInsert);
                         }
 
-                        if (ctx.mounted) Navigator.pop(ctx);
+                        if (ctx.mounted) Navigator.of(ctx).pop();
                         await _loadData();
 
                         if (mounted) {
@@ -573,7 +671,7 @@ class _PaymentsAdminViewState extends State<PaymentsAdminView>
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.pop(ctx),
+              onPressed: () => Navigator.of(ctx).pop(),
               child: const Text('Cancelar', style: TextStyle(color: RecreaTheme.textoMudo)),
             ),
             ElevatedButton(
@@ -600,7 +698,7 @@ class _PaymentsAdminViewState extends State<PaymentsAdminView>
                         }
 
                         await _supabase.from('payments').insert(insertData);
-                        if (ctx.mounted) Navigator.pop(ctx);
+                        if (ctx.mounted) Navigator.of(ctx).pop();
                         _loadData();
                       } catch (e) {
                         ScaffoldMessenger.of(context).showSnackBar(
@@ -990,21 +1088,38 @@ class _PaymentsAdminViewState extends State<PaymentsAdminView>
                                     ),
                                   Row(
                                     children: [
+                                      IconButton(
+                                        onPressed: () => _confirmDeletePayment(p),
+                                        icon: const Icon(
+                                          Icons.delete_outline_rounded,
+                                          color: RecreaTheme.textoMudo,
+                                          size: 20,
+                                        ),
+                                        tooltip: 'Eliminar cobro erróneo',
+                                        constraints: const BoxConstraints(),
+                                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                                      ),
                                       if (hasParentPhone)
                                         IconButton(
                                           onPressed: () => _sendPaymentWhatsAppReminder(p),
                                           icon: const Icon(Icons.chat_rounded, color: RecreaTheme.turquesa, size: 22),
                                           tooltip: 'Recordar por WhatsApp',
+                                          constraints: const BoxConstraints(),
+                                          padding: const EdgeInsets.symmetric(horizontal: 6),
                                         ),
                                       IconButton(
                                         onPressed: () => _updateStatus(p['id'], 'RECHAZADO'),
-                                        icon: const Icon(Icons.cancel_rounded, color: RecreaTheme.rosa, size: 26),
+                                        icon: const Icon(Icons.cancel_rounded, color: RecreaTheme.rosa, size: 25),
                                         tooltip: 'Rechazar / Observar',
+                                        constraints: const BoxConstraints(),
+                                        padding: const EdgeInsets.symmetric(horizontal: 6),
                                       ),
                                       IconButton(
                                         onPressed: () => _updateStatus(p['id'], 'PAGADO'),
-                                        icon: const Icon(Icons.check_circle_rounded, color: RecreaTheme.verde, size: 26),
+                                        icon: const Icon(Icons.check_circle_rounded, color: RecreaTheme.verde, size: 25),
                                         tooltip: 'Aprobar Pago',
+                                        constraints: const BoxConstraints(),
+                                        padding: const EdgeInsets.only(left: 6),
                                       ),
                                     ],
                                   ),

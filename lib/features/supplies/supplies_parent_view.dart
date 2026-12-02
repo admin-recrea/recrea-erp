@@ -350,7 +350,7 @@ class _SuppliesParentViewState extends State<SuppliesParentView> {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx),
+            onPressed: () => Navigator.of(ctx).pop(),
             child: const Text('Cancelar', style: TextStyle(color: RecreaTheme.textoMudo)),
           ),
           ElevatedButton(
@@ -358,7 +358,7 @@ class _SuppliesParentViewState extends State<SuppliesParentView> {
               final String itemName = nameCtrl.text.trim();
               if (itemName.isEmpty) return;
 
-              Navigator.pop(ctx);
+              Navigator.of(ctx).pop();
               setState(() => _isLoading = true);
 
               try {
@@ -395,6 +395,87 @@ class _SuppliesParentViewState extends State<SuppliesParentView> {
             child: const Text('Asignar'),
           ),
         ],
+      ),
+    );
+  }
+
+  Future<void> _confirmDeleteSupplyFromClassroom(String supplyName) async {
+    if (_classroomStudents.isEmpty) return;
+    bool isDeleting = false;
+
+    await showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: RecreaTheme.blanco,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+          title: const Text(
+            '¿Eliminar útil del aula?',
+            style: TextStyle(fontWeight: FontWeight.bold, color: RecreaTheme.rosa),
+          ),
+          content: Text(
+            'Se eliminará "$supplyName" de la lista de todos los alumnos del aula seleccionada.',
+            style: const TextStyle(color: RecreaTheme.oscuro, fontSize: 13.5),
+          ),
+          actions: [
+            TextButton(
+              onPressed: isDeleting ? null : () => Navigator.of(ctx).pop(),
+              child: const Text('Cancelar', style: TextStyle(color: RecreaTheme.textoMudo)),
+            ),
+            ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: RecreaTheme.rosa,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: isDeleting
+                  ? null
+                  : () async {
+                      setDialogState(() => isDeleting = true);
+                      try {
+                        final studentIds = _classroomStudents
+                            .map((s) => s['id'].toString())
+                            .toList();
+                        await _supabase
+                            .from('student_supplies')
+                            .delete()
+                            .inFilter('student_id', studentIds)
+                            .eq('name', supplyName);
+
+                        if (ctx.mounted) Navigator.of(ctx).pop();
+                        if (_selectedClassroomId != null) {
+                          await _loadClassroomMatrix(_selectedClassroomId!);
+                        }
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text('"$supplyName" eliminado del aula.'),
+                              backgroundColor: RecreaTheme.oscuro,
+                            ),
+                          );
+                        }
+                      } catch (e) {
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                ErrorTranslator.translate(
+                                  e,
+                                  fallback: 'No se pudo eliminar el útil.',
+                                ),
+                              ),
+                              backgroundColor: RecreaTheme.rosa,
+                            ),
+                          );
+                        }
+                      } finally {
+                        if (ctx.mounted) setDialogState(() => isDeleting = false);
+                      }
+                    },
+              icon: const Icon(Icons.delete_outline_rounded, size: 18),
+              label: Text(isDeleting ? 'Eliminando...' : 'Eliminar'),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -1173,10 +1254,32 @@ class _SuppliesParentViewState extends State<SuppliesParentView> {
               ),
               if (isLockedForTeacher)
                 const Icon(Icons.lock_rounded, size: 16, color: RecreaTheme.textoMudo)
-              else if (_role == 'admin' && isDeliveredInDb)
-                const Text(
-                  'Desmarcar',
-                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: RecreaTheme.rosa),
+              else if (_role == 'admin')
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (isDeliveredInDb)
+                      const Padding(
+                        padding: EdgeInsets.only(right: 6),
+                        child: Text(
+                          'Desmarcar',
+                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: RecreaTheme.rosa),
+                        ),
+                      ),
+                    IconButton(
+                      tooltip: 'Eliminar útil del aula',
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(),
+                      icon: const Icon(
+                        Icons.delete_outline_rounded,
+                        size: 18,
+                        color: RecreaTheme.textoMudo,
+                      ),
+                      onPressed: () => _confirmDeleteSupplyFromClassroom(
+                        item['name']?.toString() ?? '',
+                      ),
+                    ),
+                  ],
                 ),
             ],
           ),

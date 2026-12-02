@@ -5,7 +5,6 @@ import 'package:recrea_app/features/auth/auth_provider.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../core/constants/app_theme.dart';
-import '../../core/constants/supabase_keys.dart';
 import '../../core/utils/error_translator.dart';
 
 class ProfileScreen extends ConsumerStatefulWidget {
