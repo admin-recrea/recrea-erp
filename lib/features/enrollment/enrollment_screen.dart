@@ -858,8 +858,26 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
     bool docsVerifiedNow = true;
 
     // 5. Pago de Matrícula
+    const List<String> paymentConcepts = [
+      'Matrícula 2026',
+      'Matrícula + Pensión Marzo',
+      'Pensión Enero',
+      'Pensión Febrero',
+      'Pensión Marzo',
+      'Pensión Abril',
+      'Pensión Mayo',
+      'Pensión Junio',
+      'Pensión Julio',
+      'Pensión Agosto',
+      'Pensión Septiembre',
+      'Pensión Octubre',
+      'Pensión Noviembre',
+      'Pensión Diciembre',
+      'Terapia / Taller Extra',
+      'Materiales / Otros',
+    ];
     bool markPaymentPaid = true;
-    final conceptCtrl = TextEditingController(text: 'Matrícula 2026');
+    String selectedConcept = 'Matrícula 2026';
     final amountCtrl = TextEditingController(text: '250.00');
     String paymentMethod = 'Efectivo en Secretaría';
     final opNumberCtrl = TextEditingController(text: 'PRESENCIAL');
@@ -1326,10 +1344,25 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
                       children: [
                         Expanded(
                           flex: 2,
-                          child: TextField(
-                            controller: conceptCtrl,
+                          child: DropdownButtonFormField<String>(
+                            value: selectedConcept,
+                            isExpanded: true,
                             decoration: const InputDecoration(
-                              labelText: 'Concepto',
+                              labelText: 'Concepto de Pago',
+                            ),
+                            items: paymentConcepts
+                                .map(
+                                  (c) => DropdownMenuItem<String>(
+                                    value: c,
+                                    child: Text(
+                                      c,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                )
+                                .toList(),
+                            onChanged: (val) => setDialogState(
+                              () => selectedConcept = val ?? 'Matrícula 2026',
                             ),
                           ),
                         ),
@@ -1622,9 +1655,7 @@ class _EnrollmentScreenState extends State<EnrollmentScreen>
                           // Paso E: Registrar Pago de Matrícula (PAGADO o PENDIENTE)
                           await _supabase.from('payments').insert({
                             'student_id': newStudentId,
-                            'concept': conceptCtrl.text.trim().isEmpty
-                                ? 'Matrícula 2026'
-                                : conceptCtrl.text.trim(),
+                            'concept': selectedConcept,
                             'amount': parsedAmount,
                             'payment_method': markPaymentPaid
                                 ? paymentMethod
